@@ -9,6 +9,7 @@ from typing import Optional
 
 import httpx
 
+from utils.broker_auth_probe import note_broker_response
 from utils.lazy import LazyInit
 from utils.logging import get_logger
 
@@ -373,7 +374,12 @@ def _create_http_client() -> httpx.Client:
             # Add verify parameter to handle SSL/TLS issues in standalone mode
             verify=True,  # Can be set to False for debugging SSL issues (not recommended for production)
             # Add event hooks for latency tracking
-            event_hooks={"request": [log_request], "response": [log_response]},
+            # note_broker_response tells a session resume that the broker
+            # refused the stored token; it does nothing outside that check.
+            event_hooks={
+                "request": [log_request],
+                "response": [log_response, note_broker_response],
+            },
         )
 
         if is_standalone:

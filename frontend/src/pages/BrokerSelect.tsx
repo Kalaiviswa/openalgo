@@ -91,6 +91,10 @@ export default function BrokerSelect() {
   // The reason a sign-in failed, shown on that broker's card.
   const [cardError, setCardError] = useState<{ broker: string; message: string } | null>(null)
   const [pageError, setPageError] = useState<string | null>(null)
+  // The broker whose session Open Dashboard could not join. The server
+  // revokes a token the broker refused, but a refusal it cannot recognise
+  // leaves the card logged in, so its own login is offered beside it.
+  const [resumeFailed, setResumeFailed] = useState<string | null>(null)
   // A login waiting for the trader to confirm ending the live session.
   const [pendingLogin, setPendingLogin] = useState<{ from: string; to: string } | null>(null)
 
@@ -195,6 +199,7 @@ export default function BrokerSelect() {
     const refusal = await resumeBrokerSession()
     if (refusal) {
       setCardError({ broker: broker.id, message: refusal })
+      setResumeFailed(broker.id)
       setStarting(null)
       await refresh()
       return
@@ -339,6 +344,16 @@ export default function BrokerSelect() {
                   ) : (
                     <Button asChild variant="outline" className="w-full">
                       <Link to={brokerConfigPath(broker.id)}>Configure</Link>
+                    </Button>
+                  )}
+                  {broker.active && resumeFailed === broker.id && (
+                    <Button
+                      variant="outline"
+                      className="w-full"
+                      onClick={() => handleLogin(broker)}
+                      disabled={starting !== null}
+                    >
+                      {`Login with ${broker.name}`}
                     </Button>
                   )}
                   {broker.configured && (

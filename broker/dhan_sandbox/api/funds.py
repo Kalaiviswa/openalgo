@@ -129,7 +129,11 @@ def get_margin_data(auth_token):
     )
 
     # Check for any API errors (auth errors, service errors, after-hours etc.)
-    if res.status_code in (401, 403) or margin_data.get("errorType") or margin_data.get("status") in ("error", "failed"):
+    if (
+        res.status_code in (401, 403)
+        or margin_data.get("errorType")
+        or margin_data.get("status") in ("error", "failed")
+    ):
         error_type = margin_data.get("errorType", "")
         error_msg = margin_data.get("errorMessage") or margin_data.get("errors", "Unknown error")
         if res.status_code == 401 or is_confirmed_auth_error(

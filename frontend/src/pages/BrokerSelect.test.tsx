@@ -298,6 +298,21 @@ describe('Login while another broker is logged in', () => {
     ).toBeInTheDocument()
     expect(assigned).toEqual([])
   })
+
+  // The server still lists the broker as logged in when it could not tell the
+  // broker refused the token, so the card must not leave the trader stuck.
+  it('offers a fresh login on the card when the live session cannot be joined', async () => {
+    serve({ refuseResume: 'That broker session has ended. Log in to the broker again.' })
+    renderPage()
+    const zerodha = await card('zerodha')
+    expect(zerodha.queryByRole('button', { name: 'Login with Zerodha' })).toBeNull()
+    fireEvent.click(zerodha.getByRole('button', { name: 'Open Dashboard' }))
+    fireEvent.click(await zerodha.findByRole('button', { name: 'Login with Zerodha' }))
+    await waitFor(() => expect(assigned).toEqual(['https://broker.example/zerodha/login?state=s']))
+    // The same broker: no switch to confirm.
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(posts.map((p) => p.url)).toEqual(['/auth/broker/resume', '/auth/broker/login'])
+  })
 })
 
 // A sign-in to another broker whose reply is lost leaves the logged-in broker
