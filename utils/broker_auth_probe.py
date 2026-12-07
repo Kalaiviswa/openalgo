@@ -151,6 +151,13 @@ def _json_body(response: httpx.Response) -> tuple[Any, str | None]:
         return None, text[:200] if isinstance(text, str) and text else None
 
 
+def _error_type_and_code(body: dict[str, Any]) -> tuple[Any, Any]:
+    """The error type and code a broker answer carries, under the names brokers use."""
+    error_type = body.get("errorType") or body.get("error_type")
+    error_code = body.get("errorCode") or body.get("errorcode") or body.get("code")
+    return error_type, error_code
+
+
 def maybe_mark_http_auth_rejection(
     response: Any = None,
     payload: object = None,
@@ -165,8 +172,7 @@ def maybe_mark_http_auth_rejection(
 
     body = payload if isinstance(payload, dict) else {}
     message = next((body[key] for key in _MESSAGE_KEYS if body.get(key)), None) or raw_text
-    error_type = body.get("errorType") or body.get("error_type")
-    error_code = body.get("errorCode") or body.get("errorcode") or body.get("code")
+    error_type, error_code = _error_type_and_code(body)
 
     if not is_confirmed_auth_error(
         message, status_code=status_code, error_type=error_type, error_code=error_code
@@ -179,13 +185,23 @@ def maybe_mark_http_auth_rejection(
 
 
 def _reports_failure(body: object) -> bool:
-    """Whether a 200 body carries a broker's own failure flag."""
+    """Whether a 200 body carries a broker's own failure flag or a refused-token code.
+
+    The code counts on its own: some brokers send an auth error code in a 200
+    with no failure flag beside it (Motilal's MO8001/MO8002 in ``errorcode``),
+    and taking that answer for acceptance would ignore the refusal.
+    """
     if not isinstance(body, dict):
         return False
     if body.get("success") is False:
         return True
-    return any(
+    if any(
         str(body.get(key, "")).strip().lower() in values for key, values in _FAILURE_FLAGS.items()
+    ):
+        return True
+    return any(
+        token is not None and str(token).strip().lower() in _CONFIRMED_AUTH_ERROR_CODES
+        for token in _error_type_and_code(body)
     )
 
 

@@ -268,3 +268,25 @@ def test_resume_keeps_a_fyers_session_whose_positions_call_is_refused(monkeypatc
 
     assert revoked == []
     assert resumed == [1]
+
+
+def test_an_auth_error_code_in_a_200_answer_is_a_refusal_not_an_acceptance():
+    probe.begin_broker_auth_check()
+    _call(_client(200, {"errorcode": "MO8001", "message": "Invalid Token"}))
+    probe.mark_broker_auth_rejected("the plugin's own mark must still count")
+    assert probe.consume_broker_auth_rejection()
+
+
+def test_motilal_token_refused_in_a_200_with_only_an_error_code_is_recorded(monkeypatch):
+    """Motilal names a dead token by errorcode alone (MO8002), in a 200."""
+    import broker.motilal.api.funds as motilal_funds
+
+    monkeypatch.setenv("BROKER_API_KEY", "key")
+    monkeypatch.setattr(
+        motilal_funds,
+        "get_httpx_client",
+        lambda: _client(200, {"errorcode": "MO8002", "message": "Token Expired"}),
+    )
+    probe.begin_broker_auth_check()
+    assert motilal_funds.get_margin_data("dead-token") == {}
+    assert probe.consume_broker_auth_rejection()
