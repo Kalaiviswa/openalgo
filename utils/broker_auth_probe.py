@@ -83,6 +83,7 @@ def begin_broker_auth_check() -> None:
     """Start recording whether the broker refuses the token on this thread."""
     _check_state.active = True
     _check_state.rejection_reason = None
+    _check_state.token_accepted = False
 
 
 def broker_auth_check_active() -> bool:
@@ -91,8 +92,13 @@ def broker_auth_check_active() -> bool:
 
 
 def mark_broker_auth_rejected(reason: str | None = None) -> None:
-    """Record that the broker refused the token, while a check is running."""
-    if not broker_auth_check_active():
+    """Record that the broker refused the token, while a check is running.
+
+    Ignored once the broker has accepted the token in this check: a funds call
+    can make follow-up requests (Fyers reads positions after funds), and a
+    refusal from one of those is about that endpoint, not the token.
+    """
+    if not broker_auth_check_active() or getattr(_check_state, "token_accepted", False):
         return
     if not getattr(_check_state, "rejection_reason", None):
         _check_state.rejection_reason = str(reason or "authentication rejected")
@@ -188,9 +194,14 @@ def note_broker_response(response: httpx.Response) -> None:
 
     Does nothing outside a check. A successful answer is read only for a
     broker's failure flag, so a field that happens to mention a session in a
-    good answer is never taken for a refusal.
+    good answer is never taken for a refusal; it marks the token accepted, and
+    no later refusal in the same check counts.
     """
-    if not broker_auth_check_active() or getattr(_check_state, "rejection_reason", None):
+    if (
+        not broker_auth_check_active()
+        or getattr(_check_state, "rejection_reason", None)
+        or getattr(_check_state, "token_accepted", False)
+    ):
         return
     try:
         if response.status_code == 401:
@@ -200,6 +211,7 @@ def note_broker_response(response: httpx.Response) -> None:
         if response.status_code < 400:
             payload, _ = _json_body(response)
             if not _reports_failure(payload):
+                _check_state.token_accepted = True
                 return
             maybe_mark_http_auth_rejection(response, payload)
             return

@@ -173,3 +173,98 @@ def test_resume_keeps_the_session_when_the_broker_is_only_unavailable(monkeypatc
         monkeypatch, 503, {"message": "Service unavailable"}, may_resume=True
     )
     assert revoked == []
+
+
+def _routed_client(answers):
+    """A client answering each path from `answers`, with the shared hook."""
+
+    def _answer(request):
+        status, body = answers[request.url.path]
+        return httpx.Response(status, json=body)
+
+    return httpx.Client(
+        transport=httpx.MockTransport(_answer),
+        event_hooks={"response": [probe.note_broker_response]},
+    )
+
+
+def test_a_refusal_after_the_token_was_accepted_is_not_recorded():
+    probe.begin_broker_auth_check()
+    client = _routed_client({"/funds": (200, {"s": "ok"}), "/positions": (401, {})})
+    with client:
+        client.get("https://broker.example/funds")
+        client.get("https://broker.example/positions")
+    probe.mark_broker_auth_rejected("a plugin saw a refusal on a later call")
+    assert probe.consume_broker_auth_rejection() is None
+
+
+def test_a_refusal_before_any_accepted_answer_is_recorded():
+    probe.begin_broker_auth_check()
+    client = _routed_client({"/funds": (401, {}), "/positions": (200, {"s": "ok"})})
+    with client:
+        client.get("https://broker.example/funds")
+        client.get("https://broker.example/positions")
+    assert probe.consume_broker_auth_rejection()
+
+
+def test_a_new_check_forgets_that_the_last_one_accepted_the_token():
+    probe.begin_broker_auth_check()
+    _call(_client(200, {"s": "ok"}))
+    probe.consume_broker_auth_rejection(end=True)
+    probe.begin_broker_auth_check()
+    _call(_client(401, {}))
+    assert probe.consume_broker_auth_rejection()
+
+
+def test_resume_keeps_a_fyers_session_whose_positions_call_is_refused(monkeypatch, app_context):
+    """Fyers reads positions after funds; a refusal there says nothing about the token."""
+    import broker.fyers.api.funds as fyers_funds
+    import broker.fyers.api.order_api as fyers_orders
+
+    session["user"] = "trader"
+    revoked = []
+    client = _routed_client(
+        {
+            "/api/v3/funds": (
+                200,
+                {
+                    "s": "ok",
+                    "code": 200,
+                    "fund_limit": [
+                        {"title": "Clear Balance", "equityAmount": 100, "commodityAmount": 0}
+                    ],
+                },
+            ),
+            "/api/v3/positions": (401, {"s": "error", "code": -16, "message": "Unauthorized"}),
+        }
+    )
+    monkeypatch.setenv("BROKER_API_KEY", "APP-100")
+    monkeypatch.setattr(fyers_funds, "_cache", {})
+    monkeypatch.setattr(fyers_funds, "get_httpx_client", lambda: client)
+    monkeypatch.setattr(fyers_orders, "get_httpx_client", lambda: client)
+    monkeypatch.setattr(
+        auth_db,
+        "get_auth_token_dbquery",
+        lambda username: SimpleNamespace(
+            auth="encrypted", feed_token=None, broker="fyers", user_id="u1", is_revoked=False
+        ),
+    )
+    monkeypatch.setattr(auth_db, "decrypt_token", lambda token: "live-token")
+    real_import = importlib.import_module
+    monkeypatch.setattr(
+        importlib,
+        "import_module",
+        lambda name: fyers_funds if name == "broker.fyers.api.funds" else real_import(name),
+    )
+    monkeypatch.setattr(
+        auth_db,
+        "upsert_auth",
+        lambda name, token, broker, **kwargs: revoked.append(kwargs.get("revoke")),
+    )
+    resumed = []
+    monkeypatch.setattr(auth_utils, "handle_auth_success", lambda **kwargs: resumed.append(1))
+
+    auth_bp_module._try_resume_broker_session("trader")
+
+    assert revoked == []
+    assert resumed == [1]
