@@ -184,7 +184,9 @@ def start_broker_login():
     if broker not in enabled_brokers():
         return jsonify({"status": "error", "message": "Choose a broker from the list."}), 400
 
-    if session.get("logged_in") and session.get("broker") == broker:
+    # Only a browser logged in since the rollover is sent to the dashboard: an
+    # older one would land there on a dead token, so it logs in again.
+    if session.get("logged_in") and session.get("broker") == broker and is_session_valid():
         from database.auth_db import get_auth_token
 
         if get_auth_token(session.get("user")):
@@ -228,8 +230,31 @@ def resume_broker_session():
     if "user" not in session:
         return jsonify({"status": "error", "message": "Sign in to OpenAlgo first."}), 401
     if session.get("logged_in"):
-        return jsonify({"status": "success", "redirect": "/dashboard"})
+        if is_session_valid():
+            return jsonify({"status": "success", "redirect": "/dashboard"})
+        # This path skips the app's rollover check, so a browser logged in
+        # before the rollover is ended here, as any other page would end it.
+        revoke_user_tokens()
+        session.clear()
+        return jsonify(
+            {
+                "status": "error",
+                "message": "Your session ended at the daily rollover. Sign in again.",
+                "redirect": "/login",
+            }
+        ), 401
     resumed = _try_resume_broker_session(session["user"])
+    if resumed is not None:
+        from database.auth_db import log_login_attempt
+
+        log_login_attempt(
+            session["user"],
+            get_real_ip(),
+            request.headers.get("User-Agent", ""),
+            status="success",
+            login_type="resume",
+            broker=session.get("broker"),
+        )
     if resumed is None:
         return jsonify(
             {
@@ -349,6 +374,23 @@ def _try_resume_broker_session(username):
             return None
 
         broker = auth_obj.broker
+
+        # A token stored before the daily rollover is dead at the broker or
+        # about to be: some brokers still accept it for a few hours, so the
+        # funds check below cannot be trusted to refuse it. Resuming it would
+        # show the broker as logged in for the rest of the day with nothing
+        # behind it. The commit refuses a resume the rollover overtook.
+        from utils.broker_keys import _never_expires, broker_login_since_rollover
+        from utils.session import last_rollover_boundary
+
+        g.broker_resume_rollover = last_rollover_boundary()
+        if not _never_expires(broker) and not broker_login_since_rollover(username, broker):
+            logger.info(
+                f"Not resuming the {broker} session for {username}: it is from before the daily rollover"
+            )
+            _revoke_expired_broker_session(username, broker, auth_token)
+            return None
+
         feed_token = decrypt_token(auth_obj.feed_token) if auth_obj.feed_token else None
         user_id = auth_obj.user_id
 

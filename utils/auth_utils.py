@@ -746,7 +746,8 @@ def end_broker_login():
     g.pop("broker_login_keys", None)
     g.pop("broker_login_started_at", None)
     g.pop("broker_publish_if", None)
-    completed = bool(g.pop("broker_login_completed", False))
+    g.pop("broker_resume_rollover", None)
+    completed =bool(g.pop("broker_login_completed", False))
     release_login_slot(g.pop("broker_login_slot", None))
     return completed
 
@@ -820,6 +821,18 @@ def _commit_refusal(username, broker):
     publish_if = g.get("broker_publish_if")
     if publish_if is not None and publication_generation() != publish_if:
         return "login_failed", "Another broker login completed meanwhile. Log in again."
+    resume_rollover = g.get("broker_resume_rollover")
+    if resume_rollover is not None:
+        from utils.broker_keys import _never_expires
+        from utils.session import last_rollover_boundary
+
+        # A resume checked before the rollover and committing after it would
+        # carry the old day's token into the new day.
+        if not _never_expires(broker) and last_rollover_boundary() > resume_rollover:
+            return (
+                "login_failed",
+                "The broker session ended at the daily rollover. Log in to the broker again.",
+            )
     return None
 
 
@@ -972,19 +985,23 @@ def handle_auth_success(auth_token, user_session_key, broker, feed_token=None, u
 
     logger.info(f"User {user_session_key} logged in successfully with broker {broker}")
 
-    # Log OAuth login attempt (resume logins are logged separately in auth.py)
-    try:
-        from database.auth_db import log_login_attempt
-        log_login_attempt(
-            username=user_session_key,
-            ip_address=get_real_ip(),
-            device_info=request.headers.get("User-Agent", ""),
-            status="success",
-            login_type="oauth",
-            broker=broker,
-        )
-    except Exception:
-        pass  # Don't block login if logging fails
+    # Only a login that brought a new token is recorded as "oauth": whether the
+    # stored token is from the current trading day is read from those records
+    # (broker_login_since_rollover). A resume keeps the old token, so its
+    # caller records it under its own type.
+    if g.get("broker_resume_rollover") is None:
+        try:
+            from database.auth_db import log_login_attempt
+            log_login_attempt(
+                username=user_session_key,
+                ip_address=get_real_ip(),
+                device_info=request.headers.get("User-Agent", ""),
+                status="success",
+                login_type="oauth",
+                broker=broker,
+            )
+        except Exception:
+            pass  # Don't block login if logging fails
 
     # The callback keeps this broker's keys staged until it ends; they are
     # published above.

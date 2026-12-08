@@ -152,6 +152,15 @@ def _logged_in(broker, fresh=True):
             last_seen=login.replace(tzinfo=None),
         )
     )
+    auth_db.db_session.add(
+        auth_db.LoginAttempt(
+            username=USER,
+            status="success",
+            login_type="oauth",
+            broker=broker,
+            timestamp=login.replace(tzinfo=None),
+        )
+    )
     auth_db.db_session.commit()
     broker_keys.forget_logged_in_broker()
 
@@ -3862,3 +3871,144 @@ def test_only_a_browser_on_a_broker_is_held_to_it(stores):
         before_broker_login = auth_db.get_auth_token(USER)
 
     assert outside == api_request == before_broker_login == "tok"
+
+
+def test_a_resume_refuses_and_revokes_a_token_from_before_the_rollover(
+    stores, environment, commit, monkeypatch
+):
+    """A password sign-in after 03:00, with a device session dated today, while
+    the stored broker token is from a broker login before the rollover: it is
+    revoked, not resumed, and not checked with the broker, so the card offers
+    Login instead of Open Dashboard."""
+    import broker.zerodha.api.funds as funds
+
+    environment.write(ENV_ZERODHA)
+    _logged_in("zerodha", fresh=False)
+    auth_db.db_session.add(
+        auth_db.ActiveSession(
+            username=USER,
+            session_id=os.urandom(8).hex(),
+            broker=None,
+            login_time=datetime.now(IST).replace(tzinfo=None),
+            last_seen=datetime.now(IST).replace(tzinfo=None),
+        )
+    )
+    auth_db.db_session.commit()
+    called = []
+    monkeypatch.setattr(funds, "get_margin_data", lambda token: called.append(token) or {})
+
+    with _app().test_request_context("/auth/login", method="POST"):
+        from flask import session
+
+        session["user"] = USER
+        assert auth_bp_module._try_resume_broker_session(USER) is None
+
+    assert called == []
+    assert auth_db.Auth.query.filter_by(name=USER).first().is_revoked is True
+    broker_keys.forget_logged_in_broker()
+    assert broker_keys.live_broker() is None
+
+
+def _recorded(login_type, when):
+    auth_db.db_session.add(
+        auth_db.LoginAttempt(
+            username=USER,
+            status="success",
+            login_type=login_type,
+            broker="zerodha",
+            timestamp=when.replace(tzinfo=None),
+        )
+    )
+    auth_db.db_session.commit()
+
+
+def test_a_resume_after_the_rollover_does_not_make_yesterdays_token_live(stores, environment):
+    """A device session and a resume record dated today carry yesterday's token:
+    only a broker login since the rollover makes the card show it logged in."""
+    environment.write(ENV_ZERODHA)
+    _logged_in("zerodha", fresh=False)
+    now = datetime.now(IST)
+    auth_db.db_session.add(
+        auth_db.ActiveSession(
+            username=USER,
+            session_id=os.urandom(8).hex(),
+            broker="zerodha",
+            login_time=now.replace(tzinfo=None),
+            last_seen=now.replace(tzinfo=None),
+        )
+    )
+    auth_db.db_session.commit()
+    _recorded("resume", now)
+
+    assert broker_keys.live_broker() is None
+    listed = _signed_in(_app()).get("/api/broker/list", headers=JSON).get_json()
+    assert listed["data"]["logged_in"] is None
+
+    _recorded("oauth", now)
+    assert broker_keys.live_broker() == "zerodha"
+
+
+def test_a_resume_is_recorded_as_a_resume_not_as_a_broker_login(
+    stores, environment, commit, monkeypatch
+):
+    """Open Dashboard joins today's session and records it as a resume, so a
+    later freshness read never takes the resume for a new token."""
+    import broker.zerodha.api.funds as funds
+
+    environment.write(ENV_ZERODHA)
+    _logged_in("zerodha")
+    monkeypatch.setattr(funds, "get_margin_data", lambda token: {"availablecash": "1.00"})
+
+    joined = _signed_in(_app()).post("/auth/broker/resume")
+
+    assert joined.status_code == 200 and joined.get_json()["status"] == "success"
+    recorded = auth_db.LoginAttempt.query.order_by(auth_db.LoginAttempt.id).all()
+    assert [(r.login_type, r.broker) for r in recorded] == [
+        ("oauth", "zerodha"),
+        ("resume", "zerodha"),
+    ]
+
+
+def test_a_resume_the_rollover_overtakes_is_not_stored(stores, environment, commit, monkeypatch):
+    """Checked before the rollover, committing after it: the old day's token
+    is not carried into the new day."""
+    import broker.zerodha.api.funds as funds
+    import utils.session as session_module
+
+    environment.write(ENV_ZERODHA)
+    _logged_in("zerodha")
+    next_boundary = last_rollover_boundary() + timedelta(days=1)
+
+    def checked_as_the_day_rolls(token):
+        monkeypatch.setattr(session_module, "last_rollover_boundary", lambda: next_boundary)
+        return {"availablecash": "1.00"}
+
+    monkeypatch.setattr(funds, "get_margin_data", checked_as_the_day_rolls)
+
+    with _app().test_request_context("/auth/login", method="POST"):
+        from flask import session
+
+        session["user"] = USER
+        assert auth_bp_module._try_resume_broker_session(USER) is None
+        assert not session.get("logged_in")
+
+    assert auth_db.ActiveSession.query.count() == 1
+
+
+def test_a_browser_logged_in_before_the_rollover_is_not_sent_to_the_dashboard(stores, environment):
+    """Open Dashboard and Login with skip the app's rollover check, so they
+    check the browser's own login time."""
+    environment.write(ENV_ZERODHA)
+    _logged_in("zerodha", fresh=False)
+    before = (last_rollover_boundary() - timedelta(hours=1)).isoformat()
+    app = _app()
+
+    stale = _signed_in(app, logged_in=True, broker="zerodha", login_time=before)
+    started = stale.post("/auth/broker/login", json={"broker": "zerodha"})
+    assert started.get_json().get("url") != "/dashboard"
+
+    resumed = stale.post("/auth/broker/resume")
+    assert resumed.status_code == 401
+    assert resumed.get_json()["redirect"] == "/login"
+    with stale.session_transaction() as sess:
+        assert "user" not in sess

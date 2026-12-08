@@ -31,6 +31,14 @@ from utils.httpx_client import get_httpx_client  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
+def _token_is_from_today(monkeypatch):
+    """The stored token is taken as signed in to today (see test_broker_keys.py)."""
+    import utils.broker_keys as broker_keys_module
+
+    monkeypatch.setattr(broker_keys_module, "broker_login_since_rollover", lambda *args: True)
+
+
+@pytest.fixture(autouse=True)
 def _no_check_left_running():
     probe.consume_broker_auth_rejection(end=True)
     yield

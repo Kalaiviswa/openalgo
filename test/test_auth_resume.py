@@ -37,6 +37,10 @@ def _keys_in_place(monkeypatch):
     monkeypatch.setattr(auth_utils, "begin_broker_login", lambda *args, **kwargs: None)
     # The session these tests read is a stand-in, so it is taken as still stored.
     monkeypatch.setattr(auth_bp_module, "_stored_session_unchanged", lambda *args: True)
+    # Whether the stored token is from today is tested in test_broker_keys.py.
+    import utils.broker_keys as broker_keys_module
+
+    monkeypatch.setattr(broker_keys_module, "broker_login_since_rollover", lambda *args: True)
 
 
 @pytest.fixture()

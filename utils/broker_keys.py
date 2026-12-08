@@ -36,7 +36,6 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 
 # utils.config reloads .env over the environment the first time it is imported
@@ -429,45 +428,35 @@ def _never_expires(broker):
     return broker_type(broker) == "crypto"
 
 
-def _signed_in_since_rollover(username, broker):
-    """Whether this broker's session was opened during the current trading day.
+def broker_login_since_rollover(username: str, broker: str) -> bool:
+    """Whether the trader logged in to this broker since the last daily rollover.
 
-    Either a device holds a session from today, or a broker login (fresh or
-    resumed) for this broker was recorded since the rollover. The second
-    matters because a password change or reset clears every device session but
-    leaves the broker token live: the slot must stay held until the token is
+    Only a completed broker login counts (login type "oauth"). A password
+    sign-in, a device session and a resume of the stored token all happen
+    without a new token, so none of them can make a token stored before the
+    rollover look current. A password change or reset clears every device
+    session but leaves this record, so the slot stays held until the token is
     revoked or the day ends.
     """
     import pytz
 
-    from database.auth_db import LoginAttempt, get_active_sessions
+    from database.auth_db import LoginAttempt
     from utils.session import last_rollover_boundary
 
-    ist = pytz.timezone("Asia/Kolkata")
-    boundary = last_rollover_boundary()
-
-    def _ist(value):
-        if isinstance(value, str):
-            try:
-                value = datetime.fromisoformat(value)
-            except ValueError:
-                return None
-        if value is None:
-            return None
-        return ist.localize(value) if value.tzinfo is None else value
-
-    for sess in get_active_sessions(username):
-        login = _ist(sess.get("login_time"))
-        if login is not None and login >= boundary:
-            return True
-
     latest = (
-        LoginAttempt.query.filter_by(username=username, status="success", broker=broker)
+        LoginAttempt.query.filter_by(
+            username=username, status="success", login_type="oauth", broker=broker
+        )
         .order_by(LoginAttempt.timestamp.desc())
         .first()
     )
-    login = _ist(latest.timestamp) if latest else None
-    return login is not None and login >= boundary
+    if latest is None or latest.timestamp is None:
+        return False
+    stamp = latest.timestamp
+    # SQLite drops the offset: the stored value is IST wall-clock time.
+    if stamp.tzinfo is None:
+        stamp = pytz.timezone("Asia/Kolkata").localize(stamp)
+    return bool(stamp >= last_rollover_boundary())
 
 
 def logged_in_broker():
@@ -515,7 +504,7 @@ def live_broker():
         for row in rows:
             if not (row.auth and row.broker):
                 continue
-            if _never_expires(row.broker) or _signed_in_since_rollover(row.name, row.broker):
+            if _never_expires(row.broker) or broker_login_since_rollover(row.name, row.broker):
                 return row.broker
     except Exception:
         logger.exception("Could not read which broker is logged in")
