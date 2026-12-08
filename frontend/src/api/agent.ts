@@ -299,6 +299,8 @@ export interface AgentSettings {
   monthly_spend_limit_usd: string
   /** A model reads finished chats for lasting facts the trader stated. Off by default. */
   memory_notice: boolean
+  /** Chats show each answer's tokens and cost, and the conversation's total. Off by default. */
+  show_usage: boolean
 }
 
 /**
@@ -737,6 +739,10 @@ export interface Bot {
   description: string | null
   instructions: string | null
   color: string | null
+  /** The ink of the mascot's face; null cuts the face out of the body. */
+  face_color: 'white' | 'black' | null
+  /** The mascot's body, one of the server's `BODY_SHAPES`; null is the candle. */
+  shape: string | null
   /** Null runs on the default model. */
   model_id: number | null
   /** Null uses the model row's own. */
@@ -749,6 +755,8 @@ export interface Bot {
    * mode. Off by default.
    */
   paper: boolean
+  /** Out of the sidebar and unable to answer until restored; its chats are kept. */
+  archived: boolean
   position: number
   created_at: string
   updated_at: string
@@ -762,12 +770,15 @@ export type BotValues = Partial<
     | 'description'
     | 'instructions'
     | 'color'
+    | 'face_color'
+    | 'shape'
     | 'model_id'
     | 'reasoning_effort'
     | 'toolkits'
     | 'connectors'
     | 'may_trade'
     | 'paper'
+    | 'archived'
     | 'position'
   >
 >
@@ -1007,8 +1018,13 @@ export interface ChatMessage {
   content: string
   tools: ToolCall[]
   notices: MessageNotice[]
+  /** Set on a `user` row the server wrote, such as a check-back's opening; null for the trader's words. */
+  origin?: MessageOrigin | null
   created_at: string
 }
+
+/** Who wrote a user row the trader did not type: a check-back's, a routine's or a watch's opening. */
+export type MessageOrigin = 'check_back' | 'routine' | 'watch'
 
 export interface ConversationDetail {
   conversation: Conversation
@@ -1712,6 +1728,257 @@ export async function steerQueued(conversationId: number, queuedId: number): Pro
 }
 
 /** Remove a waiting question. 404 when it was sent in the meantime. */
+/** A time the bot set to come back to a chat: one waiting, or one that failed. */
+export interface CheckBack {
+  id: number
+  conversation_id: number
+  note: string
+  /** UTC ISO. */
+  due_at: string
+  status: 'pending' | 'starting' | 'failed'
+  /** Why a failed one failed. */
+  outcome: string | null
+  created_at: string
+}
+
+export interface Watch {
+  id: number
+  conversation_id: number
+  symbol: string
+  exchange: string
+  /** Set on an order watch, which its order's update ends rather than a price. */
+  orderid: string | null
+  /** A price watch is met at or past `level`; an order watch has `order` and level 0. */
+  condition: 'above' | 'below' | 'order'
+  level: number
+  note: string
+  status: 'watching' | 'expired'
+  /** The price when it was set; null when it could not be read then. */
+  set_price: number | null
+  last_price: number | null
+  /** UTC ISO. */
+  expires_at: string
+  created_at: string
+}
+
+/** One line of the trader's inbox: a turn nobody watched, and how it went. */
+export interface InboxLine {
+  id: number
+  bot_id: number | null
+  /** Null for a routine run whose chat was removed when it could not start. */
+  conversation_id: number | null
+  /** `approval`: the turn waits on the trader in its chat; `failed`: it could not start. */
+  kind: 'result' | 'approval' | 'failed'
+  origin: MessageOrigin
+  /** The turn's opening, without its marker. */
+  subject: string
+  /** What the bot answered, cut short, or why it could not start. */
+  text: string
+  created_at: string
+  read_at: string | null
+}
+
+export interface InboxView {
+  /** The newest lines, newest first. */
+  rows: InboxLine[]
+  /** How many of all the lines are unread. */
+  unread: number
+  /** Every chat with an unread line, listed or not. */
+  unread_chats: number[]
+}
+
+/** Which lines to mark read: one, a chat's, or with neither, all. */
+export interface InboxReadTarget {
+  id?: number
+  conversation_id?: number
+}
+
+export async function getInbox(): Promise<InboxView> {
+  const response = await webClient.get<{ data: InboxView }>(`${AGENT_API_BASE}/inbox`)
+  return response.data.data
+}
+
+export async function markInboxRead(target: InboxReadTarget): Promise<void> {
+  await webClient.post(`${AGENT_API_BASE}/inbox/read`, target)
+}
+
+export async function clearInboxLine(id: number): Promise<void> {
+  await webClient.delete(`${AGENT_API_BASE}/inbox/${id}`)
+}
+
+/** A chat app the trader talks to their bots from, once paired. */
+export interface ChatChannel {
+  kind: 'telegram'
+  /** How the app names the account, such as `@trader`. */
+  label: string
+  bot_id: number | null
+  conversation_id: number | null
+  /** Whether turns started from the app may use the order tools. Off until turned on. */
+  trading: boolean
+  created_at: string
+}
+
+export interface ChannelListing {
+  channels: ChatChannel[]
+  /** Whether OpenAlgo's Telegram bot is running, so a code can be sent to it. */
+  telegram: { running: boolean; bot_username: string | null }
+}
+
+/** A one-time code that pairs the trader's account in a chat app. */
+export interface PairingCode {
+  code: string
+  expires_at: string
+  bot_username: string | null
+}
+
+export async function listChannels(): Promise<ChannelListing> {
+  const response = await webClient.get<{ data: ChannelListing }>(`${AGENT_API_BASE}/channels`)
+  return response.data.data
+}
+
+export async function makePairingCode(kind: ChatChannel['kind']): Promise<PairingCode> {
+  const response = await webClient.post<{ data: PairingCode }>(
+    `${AGENT_API_BASE}/channels/${kind}/code`
+  )
+  return response.data.data
+}
+
+export async function setChannelTrading(
+  kind: ChatChannel['kind'],
+  trading: boolean
+): Promise<void> {
+  await webClient.patch(`${AGENT_API_BASE}/channels/${kind}`, { trading })
+}
+
+export async function unpairChannel(kind: ChatChannel['kind']): Promise<void> {
+  await webClient.delete(`${AGENT_API_BASE}/channels/${kind}`)
+}
+
+export async function listWatches(conversationId: number): Promise<Watch[]> {
+  const response = await webClient.get<{ data: Watch[] }>(
+    `${AGENT_API_BASE}/conversations/${conversationId}/watches`
+  )
+  return response.data.data ?? []
+}
+
+/** Stop a watch, or clear one that ended unmet. */
+export async function cancelWatch(conversationId: number, watchId: number): Promise<void> {
+  await webClient.delete(`${AGENT_API_BASE}/conversations/${conversationId}/watches/${watchId}`)
+}
+
+export async function listCheckBacks(conversationId: number): Promise<CheckBack[]> {
+  const response = await webClient.get<{ data: CheckBack[] }>(
+    `${AGENT_API_BASE}/conversations/${conversationId}/check-backs`
+  )
+  return response.data.data ?? []
+}
+
+/** Cancel a waiting check-back, or clear a failed one. */
+export async function cancelCheckBack(conversationId: number, checkBackId: number): Promise<void> {
+  await webClient.delete(
+    `${AGENT_API_BASE}/conversations/${conversationId}/check-backs/${checkBackId}`
+  )
+}
+
+export type RoutineKind = 'once' | 'daily' | 'interval'
+
+export interface RoutineSchedule {
+  kind: RoutineKind
+  /** IST: `YYYY-MM-DD HH:MM` for once, `HH:MM` otherwise. */
+  at: string
+  /** ISO weekday digits, `1` Monday to `7` Sunday. */
+  days: string
+  every_minutes: number | null
+  until: string | null
+  trading_days: boolean
+}
+
+export interface RoutineOptions {
+  web_search: boolean
+  trading_enabled: boolean
+}
+
+export type RoutineRunStatus = 'starting' | 'started' | 'failed' | 'missed' | 'skipped'
+
+export interface RoutineRun {
+  id: number
+  routine_id: number
+  /** UTC ISO. */
+  scheduled_for: string
+  status: RoutineRunStatus
+  manual: boolean
+  /** The run's chat, once it started. */
+  conversation_id: number | null
+  /** Why a run failed, was missed or was skipped. */
+  outcome: string | null
+  created_at: string
+}
+
+export interface Routine {
+  id: number
+  bot_id: number | null
+  name: string
+  task: string
+  schedule: RoutineSchedule
+  enabled: boolean
+  options: RoutineOptions
+  /** Runs in a row that could not start. */
+  failures: number
+  /** The schedule in words. */
+  described: string
+  /** UTC ISO of the next run; null when paused or finished. */
+  next_at: string | null
+  last_run: RoutineRun | null
+  created_at: string
+  updated_at: string
+}
+
+export interface RoutineValues {
+  name?: string
+  task?: string
+  schedule?: Partial<RoutineSchedule>
+  enabled?: boolean
+  options?: RoutineOptions
+}
+
+/** A bot named in a routine route: its id, or `builtin`. */
+export type RoutineBotRef = number | 'builtin'
+
+export async function listRoutines(bot: RoutineBotRef): Promise<Routine[]> {
+  const response = await webClient.get<{ data: Routine[] }>(
+    `${AGENT_API_BASE}/bots/${bot}/routines`
+  )
+  return response.data.data ?? []
+}
+
+export async function createRoutine(bot: RoutineBotRef, values: RoutineValues): Promise<Routine> {
+  const response = await webClient.post<{ data: Routine }>(
+    `${AGENT_API_BASE}/bots/${bot}/routines`,
+    values
+  )
+  return response.data.data
+}
+
+export async function updateRoutine(id: number, values: RoutineValues): Promise<Routine> {
+  const response = await webClient.patch<{ data: Routine }>(
+    `${AGENT_API_BASE}/routines/${id}`,
+    values
+  )
+  return response.data.data
+}
+
+export async function deleteRoutine(id: number): Promise<void> {
+  await webClient.delete(`${AGENT_API_BASE}/routines/${id}`)
+}
+
+/** Start a run now, outside the schedule: the run, with its chat. */
+export async function runRoutine(id: number): Promise<RoutineRun> {
+  const response = await webClient.post<{ data: RoutineRun }>(
+    `${AGENT_API_BASE}/routines/${id}/run`
+  )
+  return response.data.data
+}
+
 export async function deleteQueued(
   conversationId: number,
   queuedId: number
@@ -1773,6 +2040,60 @@ export async function deleteBot(id: number): Promise<AgentAck> {
 /** A bot's id, or `builtin` for the built-in bot, in a memory route. */
 export type MemoryOwner = number | 'builtin'
 
+/** A bot's file, as the server names it for download. */
+export interface BotFile {
+  fileName: string
+  text: string
+}
+
+/**
+ * A bot's definition as a file: its name, look, job, instructions, tools and
+ * skills, and its notes only when `withMemory`. Never its model, connectors,
+ * trading or chats.
+ */
+export async function exportBot(owner: MemoryOwner, withMemory: boolean): Promise<BotFile> {
+  const response = await webClient.get<string>(`${AGENT_API_BASE}/bots/${owner}/export`, {
+    params: withMemory ? { memory: '1' } : {},
+    responseType: 'text',
+  })
+  const named = /filename="([^"]+)"/.exec(String(response.headers['content-disposition'] ?? ''))
+  return { fileName: named?.[1] ?? 'bot.openalgo-bot.json', text: response.data }
+}
+
+/** What importing a bot file would store, checked by the server. */
+export interface BotFilePreview {
+  name: string
+  description: string | null
+  instructions: string | null
+  color: string | null
+  face_color: Bot['face_color']
+  shape: string | null
+  /** Null is every tool; a toolkit this install lacks is already dropped. */
+  toolkits: string[] | null
+  skills: string[]
+  memory_lines: number
+}
+
+const BOT_FILE_HEADERS = { 'Content-Type': 'application/json' }
+
+/** Check a bot file without storing anything. */
+export async function checkBotFile(file: Blob): Promise<BotFilePreview> {
+  const response = await webClient.post<{ data: BotFilePreview }>(
+    `${AGENT_API_BASE}/bots/import/check`,
+    file,
+    { headers: BOT_FILE_HEADERS }
+  )
+  return response.data.data
+}
+
+/** Add the bot in a file, with its skills and notes. It arrives with trading off. */
+export async function importBot(file: Blob): Promise<Bot> {
+  const response = await webClient.post<{ data: Bot }>(`${AGENT_API_BASE}/bots/import`, file, {
+    headers: BOT_FILE_HEADERS,
+  })
+  return response.data.data
+}
+
 /** A bot's memory: the notes every chat turn of that bot reads, as stored. */
 export interface BotMemory {
   notes: string
@@ -1788,11 +2109,14 @@ export interface BotMemory {
   max_bytes: number
 }
 
-/** One field of a bot as the trader changed it. Values have secrets masked. */
+/**
+ * One field of a bot as the trader changed it, or as the bot did when the trader asked.
+ * Values have secrets masked.
+ */
 export interface BotChange {
   id: number
   at: string
-  actor: 'person'
+  actor: 'person' | 'bot'
   field: string
   summary: string
   /** The whole earlier instructions; one line for any other field. */
@@ -2095,6 +2419,13 @@ export const agentQueryKeys = {
   search: (params: SearchMessagesParams) => [...agentQueryKeys.all, 'search', params] as const,
   conversation: (id: number) => [...agentQueryKeys.all, 'conversations', id] as const,
   queue: (conversationId: number) => [...agentQueryKeys.all, 'queue', conversationId] as const,
+  checkBacks: (conversationId: number) =>
+    [...agentQueryKeys.all, 'check-backs', conversationId] as const,
+  watches: (conversationId: number) => [...agentQueryKeys.all, 'watches', conversationId] as const,
+  inbox: () => [...agentQueryKeys.all, 'inbox'] as const,
+  channels: () => [...agentQueryKeys.all, 'channels'] as const,
+  routines: () => [...agentQueryKeys.all, 'routines'] as const,
+  botRoutines: (bot: RoutineBotRef) => [...agentQueryKeys.routines(), bot] as const,
 }
 
 /**

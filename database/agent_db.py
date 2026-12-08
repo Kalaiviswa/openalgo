@@ -3,7 +3,7 @@
 Persistence for the /agent module: the LLM agent with a chat surface and a
 docked chart surface.
 
-Twelve tables, all ``ag_`` prefixed. The prefix is not decoration: this codebase
+The tables, all ``ag_`` prefixed. The prefix is not decoration: this codebase
 already carries ``strategy_``, ``sm_`` and ``flow_`` prefixes for unrelated
 things, and "model" and "message" are words several of them would otherwise
 want.
@@ -18,6 +18,12 @@ want.
 - ``ag_conversation``    what the UI lists
 - ``ag_message``         what the UI renders
 - ``ag_queued_message``  a question typed while its chat answered, sent next
+- ``ag_check_back``      a time a bot set to come back to a chat, and what to check
+- ``ag_watch``           a price or an order a bot watches in a chat
+- ``ag_routine``         a task a bot does on a schedule, each run in a chat of its own
+- ``ag_routine_run``     one row a scheduled time of a routine, and how it went
+- ``ag_inbox``           one line per unattended turn that ended or could not start
+- ``ag_channel``         a chat app the trader talks to their bots from, once paired
 - ``ag_audit``           append-only record of every mutating tool call
 - ``ag_usage``           append-only record of what each answer and summary cost
 - ``ag_engine``          per engine CLI: the program path override and its switches
@@ -75,10 +81,12 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
     func,
     or_,
+    true,
 )
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import Mapped, mapped_column, scoped_session, sessionmaker
 
@@ -139,6 +147,7 @@ REASONING_EFFORTS = ("off", "low", "medium", "high")
 SURFACES = ("chat", "chart", "voice")
 
 MESSAGE_ROLES = ("user", "assistant", "system", "tool", "compaction")
+MESSAGE_ORIGINS = ("check_back", "routine", "watch")
 
 AUDIT_PHASES = ("attempt", "result", "decision")
 
@@ -165,6 +174,7 @@ SETTING_TRADING_ENABLED = "trading_enabled"
 # The first check in services/agent/safety/risk.py. Set by an operator who wants
 # every mutating tool refused without disabling the agent itself.
 SETTING_KILL_SWITCH = "kill_switch"
+SETTING_BUILTIN_BOT_NAME = "builtin_bot_name"
 
 SECRET_PROVIDER_PREFIX = "provider:"
 SECRET_MODEL_PREFIX = "model:"
@@ -298,6 +308,10 @@ class AgBot(Base):
     description = Column(String(300), nullable=True)
     instructions = Column(Text, nullable=True)
     color = Column(String(20), nullable=True)
+    #: The ink of the mascot's face, ``white`` or ``black``; null cuts the face out of the body.
+    face_color = Column(String(8), nullable=True)
+    #: The mascot's body, one of ``services.agent.bots.BODY_SHAPES``; null is the candle.
+    shape = Column(String(16), nullable=True)
     #: An ``ag_provider_model`` row; None runs on the default model.
     model_id = Column(Integer, nullable=True)
     #: One of REASONING_EFFORTS; None leaves the model row's own default.
@@ -309,6 +323,8 @@ class AgBot(Base):
     may_trade = Column(Boolean, nullable=False, default=False)
     #: Its orders and account reads go to the sandbox, whatever the platform's mode.
     paper = Column(Boolean, nullable=False, default=False)
+    #: Out of the sidebar and unable to answer until restored; its chats are kept.
+    archived = Column(Boolean, nullable=False, default=False, server_default=false())
     position = Column(Integer, nullable=False, default=0)
 
     created_at = Column(
@@ -475,6 +491,9 @@ class AgConversation(Base):
     model_id = Column(Integer, nullable=True)
     #: The last message a noticing pass read; None before the first.
     noticed_through = Column(Integer, nullable=True)
+    #: Opened by a pick on a new bot's setup card; its turns are setup until the bot
+    #: has instructions.
+    setting_up = Column(Boolean, nullable=False, default=False, server_default=false())
 
     created_at = Column(
         DateTime, nullable=False, default=lambda: datetime.now(UTC).replace(tzinfo=None)
@@ -510,6 +529,9 @@ class AgMessage(Base):
     content = Column(Text, nullable=False, default="")
     tools = Column(JSON, nullable=True)
     notices = Column(JSON, nullable=True)
+    #: Who wrote a ``user`` row the trader did not type: one of MESSAGE_ORIGINS,
+    #: or None for the trader's own words.
+    origin = Column(String(20), nullable=True)
 
     created_at = Column(
         DateTime, nullable=False, default=lambda: datetime.now(UTC).replace(tzinfo=None)
@@ -542,6 +564,225 @@ class AgQueuedMessage(Base):
 
     created_at = Column(
         DateTime, nullable=False, default=lambda: datetime.now(UTC).replace(tzinfo=None)
+    )
+
+
+class AgCheckBack(Base):
+    """A time a bot set to come back to a chat, with what to check then.
+
+    ``status`` moves pending -> starting -> started, or to failed or cancelled.
+    The clock claims a row by moving it to ``starting`` before it asks for the
+    turn, so a row is started at most once; a row found ``starting`` after a
+    restart is failed, never started again. ``retry_at`` puts off a row whose
+    chat was busy. ``bot_id`` None is the built-in bot. ``options`` holds the
+    switches of the turn that set it (``web_search``, ``trading_enabled``), and
+    its own turn asks for the same.
+    """
+
+    __tablename__ = "ag_check_back"
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(String(80), nullable=False)
+    bot_id = Column(Integer, nullable=True)
+    conversation_id = Column(
+        Integer,
+        ForeignKey("ag_conversation.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    note = Column(String(500), nullable=False)
+    due_at = Column(DateTime, nullable=False)
+    retry_at = Column(DateTime, nullable=True)
+    status = Column(String(12), nullable=False, default="pending")
+    outcome = Column(String(300), nullable=True)
+    options = Column(JSON, nullable=True)
+    watch_id = Column(Integer, nullable=True)
+    created_at = Column(
+        DateTime, nullable=False, default=lambda: datetime.now(UTC).replace(tzinfo=None)
+    )
+    ended_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (Index("ix_ag_check_back_status_due", "status", "due_at"),)
+
+
+class AgWatch(Base):
+    """A price or an order a bot watches in a chat, with no model running.
+
+    ``status`` moves watching -> fired, expired or cancelled. Firing moves the
+    row to ``fired`` and adds a check-back due at once, with this row's id as
+    its ``watch_id``, in one transaction, so a watch fires at most once and its
+    turn starts the way a check-back's does. ``condition`` is ``above`` (the
+    price at or above ``level``) or ``below``, checked on the clock; or
+    ``order`` with ``orderid`` set and ``level`` 0, fired by the order's own
+    update. ``options`` holds the switches of the turn that set it.
+    ``fired_words`` say what it saw when it fired, which its turn's opening
+    puts before ``note``. ``paper`` marks an order read from the sandbox, the
+    book it is looked up in again at start.
+    """
+
+    __tablename__ = "ag_watch"
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(String(80), nullable=False)
+    bot_id = Column(Integer, nullable=True)
+    conversation_id = Column(
+        Integer,
+        ForeignKey("ag_conversation.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    symbol = Column(String(60), nullable=False)
+    exchange = Column(String(20), nullable=False)
+    orderid = Column(String(60), nullable=True, index=True)
+    paper = Column(Boolean, nullable=True)
+    condition = Column(String(8), nullable=False)
+    level = Column(Float, nullable=False)
+    note = Column(String(500), nullable=False)
+    status = Column(String(12), nullable=False, default="watching", index=True)
+    set_price = Column(Float, nullable=True)
+    last_price = Column(Float, nullable=True)
+    checked_at = Column(DateTime, nullable=True)
+    fired_price = Column(Float, nullable=True)
+    fired_words = Column(String(300), nullable=True)
+    expires_at = Column(DateTime, nullable=False)
+    options = Column(JSON, nullable=True)
+    created_at = Column(
+        DateTime, nullable=False, default=lambda: datetime.now(UTC).replace(tzinfo=None)
+    )
+    ended_at = Column(DateTime, nullable=True)
+
+
+class AgInbox(Base):
+    """One line of the trader's inbox: a turn nobody watched, and how it went.
+
+    A check-back's, a routine's or a watch's turn leaves one when it ends
+    (``kind`` ``result``, or ``approval`` when it waits on the trader), and a
+    start that failed leaves one too (``failed``). ``conversation_id`` is None
+    for a routine run whose chat was removed when it could not start.
+    ``read_at`` is when the trader read it.
+    """
+
+    __tablename__ = "ag_inbox"
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(String(80), nullable=False, index=True)
+    bot_id = Column(Integer, nullable=True)
+    conversation_id = Column(
+        Integer,
+        ForeignKey("ag_conversation.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    kind = Column(String(12), nullable=False)
+    origin = Column(String(16), nullable=False)
+    subject = Column(String(200), nullable=False)
+    text = Column(Text, nullable=False)
+    created_at = Column(
+        DateTime, nullable=False, default=lambda: datetime.now(UTC).replace(tzinfo=None)
+    )
+    read_at = Column(DateTime, nullable=True)
+
+
+CHANNEL_KINDS = ("telegram",)
+
+
+class AgChannel(Base):
+    """A chat app the trader talks to their bots from, paired with a one-time code.
+
+    A trader has at most one of each ``kind``, and an account in the app
+    (``external_id``, such as a Telegram user id) belongs to one trader only.
+    Messages are taken only from ``chat_id``, the private chat it paired in.
+    ``bot_id`` (None for the built-in bot) and ``conversation_id`` are where
+    its next message goes. ``trading`` lets its turns use the order tools;
+    it is off until the trader turns it on.
+    """
+
+    __tablename__ = "ag_channel"
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(String(80), nullable=False)
+    kind = Column(String(16), nullable=False)
+    external_id = Column(String(64), nullable=False)
+    chat_id = Column(String(64), nullable=False)
+    label = Column(String(120), nullable=False, default="")
+    bot_id = Column(Integer, nullable=True)
+    conversation_id = Column(Integer, nullable=True)
+    trading = Column(Boolean, nullable=False, default=False)
+    created_at = Column(
+        DateTime, nullable=False, default=lambda: datetime.now(UTC).replace(tzinfo=None)
+    )
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "kind", name="uq_ag_channel_owner"),
+        UniqueConstraint("kind", "external_id", name="uq_ag_channel_account"),
+    )
+
+
+class AgRoutine(Base):
+    """A task a bot does on a schedule, each run in a new chat of its own.
+
+    ``schedule`` is :class:`services.agent.routine_schedule.Schedule` as JSON.
+    ``failures`` counts the runs in a row that failed to start, and
+    ``failed_at`` is when the last did, which spaces out the next. ``bot_id``
+    None is the built-in bot. ``options`` holds the switches its turns ask
+    for (``web_search``, ``trading_enabled``).
+
+    SECURITY: ``search_words`` are the only words a run's web searches are
+    built from, so they hold only what the trader typed: the task typed on the
+    Routines page, or the trader's messages in the chat where a bot set the
+    task. Never a task a model wrote.
+    """
+
+    __tablename__ = "ag_routine"
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(String(80), nullable=False, index=True)
+    bot_id = Column(Integer, nullable=True)
+    name = Column(String(80), nullable=False)
+    task = Column(Text, nullable=False)
+    search_words = Column(Text, nullable=True)
+    schedule = Column(JSON, nullable=False)
+    enabled = Column(Boolean, nullable=False, default=True, server_default=true())
+    options = Column(JSON, nullable=True)
+    failures = Column(Integer, nullable=False, default=0, server_default="0")
+    failed_at = Column(DateTime, nullable=True)
+    created_at = Column(
+        DateTime, nullable=False, default=lambda: datetime.now(UTC).replace(tzinfo=None)
+    )
+    updated_at = Column(
+        DateTime, nullable=False, default=lambda: datetime.now(UTC).replace(tzinfo=None)
+    )
+
+
+class AgRoutineRun(Base):
+    """One scheduled time of a routine, or one Run now, and how it went.
+
+    Unique on the routine and the time it was for, so a time is run at most
+    once whatever brings it back. ``status``: ``starting``, ``started``,
+    ``failed``, ``missed`` or ``skipped``.
+    """
+
+    __tablename__ = "ag_routine_run"
+
+    id = Column(Integer, primary_key=True)
+    routine_id = Column(
+        Integer,
+        ForeignKey("ag_routine.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    user_id = Column(String(80), nullable=False)
+    scheduled_for = Column(DateTime, nullable=False)
+    status = Column(String(12), nullable=False)
+    manual = Column(Boolean, nullable=False, default=False, server_default=false())
+    conversation_id = Column(Integer, nullable=True)
+    outcome = Column(String(300), nullable=True)
+    created_at = Column(
+        DateTime, nullable=False, default=lambda: datetime.now(UTC).replace(tzinfo=None)
+    )
+
+    __table_args__ = (
+        UniqueConstraint("routine_id", "scheduled_for", name="uq_ag_routine_run_time"),
     )
 
 
@@ -991,6 +1232,7 @@ def conversation_to_dict(row: AgConversation, engine_kind: str | None = None) ->
         "engine_kind": engine_kind,
         "bot_id": row.bot_id,
         "model_id": row.model_id,
+        "setting_up": bool(row.setting_up),
         "created_at": _iso(row.created_at),
         "updated_at": _iso(row.updated_at),
     }
@@ -1021,6 +1263,7 @@ def message_to_dict(row: AgMessage) -> dict:
         "content": row.content or "",
         "tools": row.tools or [],
         "notices": row.notices or [],
+        "origin": row.origin,
         "created_at": _iso(row.created_at),
     }
 
@@ -2151,6 +2394,7 @@ def create_conversation(
     agno_session_id: str | None = None,
     bot_id: int | None = None,
     model_id: int | None = None,
+    setting_up: bool = False,
 ) -> tuple[dict | None, str | None]:
     """Open a conversation on one surface.
 
@@ -2163,6 +2407,7 @@ def create_conversation(
             it is already known.
         bot_id: The bot it belongs to, None for the built-in one.
         model_id: Its own model, None to follow its bot's.
+        setting_up: Opened by a pick on its bot's setup card.
 
     Returns:
         ``(payload, error)``. Exactly one of the two is not None.
@@ -2177,6 +2422,7 @@ def create_conversation(
             agno_session_id=agno_session_id,
             bot_id=bot_id,
             model_id=model_id,
+            setting_up=setting_up,
         )
         db_session.add(row)
         db_session.commit()
@@ -2542,12 +2788,15 @@ BOT_FIELDS = (
     "description",
     "instructions",
     "color",
+    "face_color",
+    "shape",
     "model_id",
     "reasoning_effort",
     "toolkits",
     "connectors",
     "may_trade",
     "paper",
+    "archived",
     "position",
 )
 
@@ -2588,12 +2837,18 @@ def any_paper_bot() -> bool:
 
 
 def get_bot(bot_id: int, user_id: str) -> AgBot | None:
-    """One bot, scoped to its owner."""
+    """One bot, scoped to its owner; None when it does not exist.
+
+    Raises:
+        SQLAlchemyError: The read failed. It is never reported as no bot: a
+            chat whose bot is unknown would run as the built-in bot, which may
+            trade live with every tool.
+    """
     try:
         return db_session.query(AgBot).filter_by(id=bot_id, user_id=user_id).first()
-    except Exception:
-        logger.exception("Could not read agent bot %s", bot_id)
-        return None
+    except SQLAlchemyError:
+        db_session.rollback()
+        raise
 
 
 def create_bot(user_id: str, values: Mapping[str, Any]) -> tuple[dict | None, str | None]:
@@ -2613,7 +2868,7 @@ def create_bot(user_id: str, values: Mapping[str, Any]) -> tuple[dict | None, st
         return None, "Could not create the bot"
 
 
-BOT_CHANGE_ACTORS = ("person",)
+BOT_CHANGE_ACTORS = ("person", "bot")
 BOT_CHANGES_KEPT = 200
 
 
@@ -2753,10 +3008,25 @@ def delete_bot(bot_id: int, user_id: str) -> tuple[bool, str | None]:
         db_session.query(AgMemoryChange).filter_by(bot_id=bot_id, user_id=user_id).delete(
             synchronize_session=False
         )
-        for owned in (AgBotChange, AgSkill, AgSkillChange):
+        routines = db_session.query(AgRoutine.id).filter_by(bot_id=bot_id, user_id=user_id)
+        db_session.query(AgRoutineRun).filter(AgRoutineRun.routine_id.in_(routines)).delete(
+            synchronize_session=False
+        )
+        for owned in (
+            AgBotChange,
+            AgSkill,
+            AgSkillChange,
+            AgCheckBack,
+            AgWatch,
+            AgRoutine,
+            AgInbox,
+        ):
             db_session.query(owned).filter_by(bot_id=bot_id, user_id=user_id).delete(
                 synchronize_session=False
             )
+        db_session.query(AgChannel).filter_by(bot_id=bot_id, user_id=user_id).update(
+            {AgChannel.bot_id: None, AgChannel.conversation_id: None}, synchronize_session=False
+        )
         db_session.delete(row)
         db_session.commit()
         return True, None
@@ -3039,9 +3309,13 @@ def delete_conversation(conversation_id: int, user_id: str) -> tuple[bool, str |
         db_session.query(AgEngineSession).filter(
             AgEngineSession.conversation_id == conversation_id
         ).delete(synchronize_session=False)
-        db_session.query(AgQueuedMessage).filter(
-            AgQueuedMessage.conversation_id == conversation_id
-        ).delete(synchronize_session=False)
+        for owned in (AgQueuedMessage, AgCheckBack, AgWatch, AgInbox):
+            db_session.query(owned).filter(owned.conversation_id == conversation_id).delete(
+                synchronize_session=False
+            )
+        db_session.query(AgChannel).filter(AgChannel.conversation_id == conversation_id).update(
+            {AgChannel.conversation_id: None}, synchronize_session=False
+        )
         db_session.delete(row)
         db_session.commit()
         return True, None
@@ -3062,6 +3336,7 @@ def add_message(
     content: str,
     tools: list | None = None,
     notices: list | None = None,
+    origin: str | None = None,
 ) -> tuple[dict | None, str | None]:
     """Append one turn, and move its conversation to the top of the list.
 
@@ -3080,6 +3355,8 @@ def add_message(
     """
     if role not in MESSAGE_ROLES:
         return None, f"Unknown message role '{role}'"
+    if origin is not None and origin not in MESSAGE_ORIGINS:
+        return None, f"Unknown message origin '{origin}'"
     try:
         row = AgMessage(
             conversation_id=conversation_id,
@@ -3087,6 +3364,7 @@ def add_message(
             content=content or "",
             tools=tools,
             notices=notices,
+            origin=origin,
         )
         db_session.add(row)
         db_session.query(AgConversation).filter(AgConversation.id == conversation_id).update(
@@ -3369,6 +3647,1081 @@ def delete_queued(conversation_id: int, queued_id: int) -> bool:
         db_session.rollback()
         logger.exception("Could not remove waiting question %s", queued_id)
         return False
+
+
+CHECK_BACK_STATUSES = ("pending", "starting", "started", "failed", "cancelled")
+CHECK_BACKS_PER_CHAT = 10
+CHECK_BACKS_PER_BOT = 50
+CHECK_BACK_NOT_FOUND = "Check-back not found"
+
+
+def check_back_to_dict(row: AgCheckBack) -> dict:
+    return {
+        "id": row.id,
+        "conversation_id": row.conversation_id,
+        "note": row.note,
+        "due_at": _iso(row.due_at),
+        "status": row.status,
+        "outcome": row.outcome,
+        "watch_id": row.watch_id,
+        "created_at": _iso(row.created_at),
+    }
+
+
+def add_check_back(
+    user_id: str,
+    bot_id: int | None,
+    conversation_id: int,
+    note: str,
+    due_at: datetime,
+    options: Mapping[str, Any] | None = None,
+) -> tuple[dict | None, str | None]:
+    """Store a check-back unless its chat or its bot already waits on as many as they may.
+
+    Returns:
+        ``(payload, error)``. Exactly one of the two is not None.
+    """
+    try:
+        waiting = db_session.query(AgCheckBack).filter(
+            AgCheckBack.user_id == user_id, AgCheckBack.status == "pending"
+        )
+        if waiting.filter(AgCheckBack.conversation_id == conversation_id).count() >= (
+            CHECK_BACKS_PER_CHAT
+        ):
+            return None, f"This chat already has {CHECK_BACKS_PER_CHAT} check-backs waiting."
+        same_bot = AgCheckBack.bot_id.is_(None) if bot_id is None else AgCheckBack.bot_id == bot_id
+        if waiting.filter(same_bot).count() >= CHECK_BACKS_PER_BOT:
+            return None, f"This bot already has {CHECK_BACKS_PER_BOT} check-backs waiting."
+        row = AgCheckBack(
+            user_id=user_id,
+            bot_id=bot_id,
+            conversation_id=conversation_id,
+            note=note,
+            due_at=due_at,
+            options=dict(options) if options else None,
+        )
+        db_session.add(row)
+        db_session.commit()
+        return check_back_to_dict(row), None
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not store a check-back in conversation %s", conversation_id)
+        return None, "Could not store the check-back"
+
+
+def check_backs_of(conversation_id: int, user_id: str) -> list[dict] | None:
+    """The chat's check-backs still waiting, and the ones that failed, soonest first.
+
+    None when the read failed.
+    """
+    try:
+        rows = (
+            db_session.query(AgCheckBack)
+            .filter(
+                AgCheckBack.conversation_id == conversation_id,
+                AgCheckBack.user_id == user_id,
+                AgCheckBack.status.in_(("pending", "starting", "failed")),
+            )
+            .order_by(AgCheckBack.due_at, AgCheckBack.id)
+            .all()
+        )
+        return [check_back_to_dict(row) for row in rows]
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not read the check-backs of conversation %s", conversation_id)
+        return None
+
+
+def cancel_check_back(
+    check_back_id: int, conversation_id: int, user_id: str
+) -> tuple[bool, str | None]:
+    """Cancel a waiting check-back, or clear a failed one from the chat.
+
+    Returns:
+        ``(done, error)``: :data:`CHECK_BACK_NOT_FOUND` when no such row waits
+        or failed in that chat.
+    """
+    try:
+        changed = (
+            db_session.query(AgCheckBack)
+            .filter(
+                AgCheckBack.id == check_back_id,
+                AgCheckBack.conversation_id == conversation_id,
+                AgCheckBack.user_id == user_id,
+                AgCheckBack.status.in_(("pending", "failed")),
+            )
+            .update(
+                {AgCheckBack.status: "cancelled", AgCheckBack.ended_at: utcnow()},
+                synchronize_session=False,
+            )
+        )
+        db_session.commit()
+        return (True, None) if changed == 1 else (False, CHECK_BACK_NOT_FOUND)
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not cancel check-back %s", check_back_id)
+        return False, "Could not cancel the check-back"
+
+
+@dataclass(frozen=True, slots=True)
+class DueCheckBack:
+    id: int
+    user_id: str
+    conversation_id: int
+    note: str
+    due_at: datetime
+    options: dict[str, Any]
+    watch_id: int | None = None
+    #: What a fired watch saw, put before its note in the opening.
+    seen: str = ""
+
+
+def due_check_backs(now: datetime, limit: int = 20) -> list[DueCheckBack]:
+    """Waiting check-backs whose time, or retry time, has come, soonest first."""
+    try:
+        rows = (
+            db_session.query(AgCheckBack)
+            .filter(
+                AgCheckBack.status == "pending",
+                func.coalesce(AgCheckBack.retry_at, AgCheckBack.due_at) <= now,
+            )
+            .order_by(AgCheckBack.due_at, AgCheckBack.id)
+            .limit(limit)
+            .all()
+        )
+        seen = _fired_words({row.watch_id for row in rows if row.watch_id is not None})
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not read the due check-backs")
+        return []
+    return [
+        DueCheckBack(
+            id=row.id,
+            user_id=row.user_id,
+            conversation_id=row.conversation_id,
+            note=row.note,
+            due_at=row.due_at,
+            options=dict(row.options) if isinstance(row.options, Mapping) else {},
+            watch_id=row.watch_id,
+            seen=seen.get(row.watch_id, "") if row.watch_id is not None else "",
+        )
+        for row in rows
+    ]
+
+
+def _fired_words(watch_ids: set[int]) -> dict[int, str]:
+    if not watch_ids:
+        return {}
+    rows = db_session.query(AgWatch.id, AgWatch.fired_words).filter(AgWatch.id.in_(watch_ids))
+    return {watch_id: words or "" for watch_id, words in rows}
+
+
+def claim_check_back(check_back_id: int) -> bool:
+    """Move a waiting check-back to ``starting``; False when another claim got there first."""
+    try:
+        claimed = (
+            db_session.query(AgCheckBack)
+            .filter(AgCheckBack.id == check_back_id, AgCheckBack.status == "pending")
+            .update({AgCheckBack.status: "starting"}, synchronize_session=False)
+        )
+        db_session.commit()
+        return claimed == 1
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not claim check-back %s", check_back_id)
+        return False
+
+
+def settle_check_back(
+    check_back_id: int,
+    status: str,
+    *,
+    outcome: str | None = None,
+    retry_at: datetime | None = None,
+) -> None:
+    """Record how a claimed check-back went: started, failed, or pending again at ``retry_at``."""
+    if status not in CHECK_BACK_STATUSES:
+        raise ValueError(f"Unknown check-back status {status!r}")
+    values: dict[Any, Any] = {
+        AgCheckBack.status: status,
+        AgCheckBack.outcome: outcome[:300] if outcome else None,
+        AgCheckBack.retry_at: retry_at,
+    }
+    if status in ("started", "failed"):
+        values[AgCheckBack.ended_at] = utcnow()
+    try:
+        db_session.query(AgCheckBack).filter(AgCheckBack.id == check_back_id).update(
+            values, synchronize_session=False
+        )
+        db_session.commit()
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not record how check-back %s went", check_back_id)
+
+
+ORDER_CONDITION = "order"
+WATCH_CONDITIONS = ("above", "below", ORDER_CONDITION)
+WATCH_STATUSES = ("watching", "fired", "expired", "cancelled")
+WATCHES_PER_CHAT = 10
+WATCHES_PER_BOT = 50
+WATCHES_PER_TRADER = 100
+WATCH_NOT_FOUND = "No such watch in this chat."
+
+
+def watch_to_dict(row: AgWatch) -> dict:
+    return {
+        "id": row.id,
+        "conversation_id": row.conversation_id,
+        "symbol": row.symbol,
+        "exchange": row.exchange,
+        "orderid": row.orderid,
+        "condition": row.condition,
+        "level": row.level,
+        "note": row.note,
+        "status": row.status,
+        "set_price": row.set_price,
+        "last_price": row.last_price,
+        "checked_at": _iso(row.checked_at),
+        "fired_price": row.fired_price,
+        "expires_at": _iso(row.expires_at),
+        "created_at": _iso(row.created_at),
+        "ended_at": _iso(row.ended_at),
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class NewWatch:
+    symbol: str
+    exchange: str
+    condition: str
+    level: float
+    note: str
+    expires_at: datetime
+    set_price: float | None
+    options: dict[str, Any]
+    orderid: str | None = None
+    paper: bool = False
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class WatchedOrder:
+    """An order a watch waits on; ``paper`` when it was read from the sandbox."""
+
+    user_id: str
+    orderid: str
+    paper: bool
+
+
+def add_watch(
+    user_id: str, bot_id: int | None, conversation_id: int, watch: NewWatch
+) -> tuple[dict | None, str | None]:
+    """Store a watch unless its chat, its bot or its trader already has as many as they may.
+
+    Returns:
+        ``(payload, error)``. Exactly one of the two is not None.
+    """
+    if watch.condition not in WATCH_CONDITIONS:
+        raise ValueError(f"Unknown watch condition {watch.condition!r}")
+    if (watch.condition == ORDER_CONDITION) != bool(watch.orderid):
+        raise ValueError("An order watch, and only an order watch, names an order")
+    try:
+        watching = db_session.query(AgWatch).filter(
+            AgWatch.user_id == user_id, AgWatch.status == "watching"
+        )
+        if watching.filter(AgWatch.conversation_id == conversation_id).count() >= (
+            WATCHES_PER_CHAT
+        ):
+            return None, f"This chat already has {WATCHES_PER_CHAT} watches."
+        if watching.filter(_same_bot(AgWatch.bot_id, bot_id)).count() >= WATCHES_PER_BOT:
+            return None, f"This bot already has {WATCHES_PER_BOT} watches."
+        if watching.count() >= WATCHES_PER_TRADER:
+            return None, f"You already have {WATCHES_PER_TRADER} watches across your bots."
+        row = AgWatch(
+            user_id=user_id,
+            bot_id=bot_id,
+            conversation_id=conversation_id,
+            symbol=watch.symbol,
+            exchange=watch.exchange,
+            orderid=watch.orderid,
+            paper=watch.paper,
+            condition=watch.condition,
+            level=watch.level,
+            note=watch.note,
+            set_price=watch.set_price,
+            last_price=watch.set_price,
+            expires_at=watch.expires_at,
+            options=dict(watch.options) or None,
+        )
+        db_session.add(row)
+        db_session.commit()
+        return watch_to_dict(row), None
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not store a watch in conversation %s", conversation_id)
+        return None, "Could not store the watch"
+
+
+def watches_of(conversation_id: int, user_id: str) -> list[dict] | None:
+    """The chat's watches still watching, and the ones that expired, oldest first.
+
+    None when the read failed.
+    """
+    try:
+        rows = (
+            db_session.query(AgWatch)
+            .filter(
+                AgWatch.conversation_id == conversation_id,
+                AgWatch.user_id == user_id,
+                AgWatch.status.in_(("watching", "expired")),
+            )
+            .order_by(AgWatch.id)
+            .all()
+        )
+        return [watch_to_dict(row) for row in rows]
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not read the watches of conversation %s", conversation_id)
+        return None
+
+
+def cancel_watch(watch_id: int, conversation_id: int, user_id: str) -> tuple[bool, str | None]:
+    """Stop a watch, or clear an expired one, of this chat's."""
+    try:
+        changed = (
+            db_session.query(AgWatch)
+            .filter(
+                AgWatch.id == watch_id,
+                AgWatch.conversation_id == conversation_id,
+                AgWatch.user_id == user_id,
+                AgWatch.status.in_(("watching", "expired")),
+            )
+            .update(
+                {AgWatch.status: "cancelled", AgWatch.ended_at: utcnow()},
+                synchronize_session=False,
+            )
+        )
+        db_session.commit()
+        return (True, None) if changed else (False, WATCH_NOT_FOUND)
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not cancel watch %s", watch_id)
+        return False, "Could not cancel the watch"
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveWatch:
+    id: int
+    user_id: str
+    conversation_id: int
+    symbol: str
+    exchange: str
+    condition: str
+    level: float
+    note: str
+    last_price: float | None
+
+
+def active_watches(now: datetime) -> list[ActiveWatch]:
+    """Every price watch still watching and not past its end, oldest first."""
+    return _watching(now, AgWatch.orderid.is_(None))
+
+
+def order_watches(user_id: str, orderid: str, now: datetime) -> list[ActiveWatch]:
+    """The trader's watches on one order still watching and not past their end."""
+    return _watching(now, AgWatch.user_id == user_id, AgWatch.orderid == orderid)
+
+
+def watched_orders(now: datetime) -> list[WatchedOrder]:
+    """Each order a watch still waits on."""
+    try:
+        rows = (
+            db_session.query(AgWatch.user_id, AgWatch.orderid, AgWatch.paper)
+            .filter(
+                AgWatch.status == "watching",
+                AgWatch.expires_at > now,
+                AgWatch.orderid.is_not(None),
+            )
+            .distinct()
+            .all()
+        )
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not read the watched orders")
+        return []
+    return sorted(WatchedOrder(str(row.user_id), str(row.orderid), bool(row.paper)) for row in rows)
+
+
+def _watching(now: datetime, *criteria: Any) -> list[ActiveWatch]:
+    try:
+        rows = (
+            db_session.query(AgWatch)
+            .filter(AgWatch.status == "watching", AgWatch.expires_at > now, *criteria)
+            .order_by(AgWatch.id)
+            .all()
+        )
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not read the watches")
+        return []
+    return [
+        ActiveWatch(
+            id=row.id,
+            user_id=row.user_id,
+            conversation_id=row.conversation_id,
+            symbol=row.symbol,
+            exchange=row.exchange,
+            condition=row.condition,
+            level=float(row.level),
+            note=row.note,
+            last_price=None if row.last_price is None else float(row.last_price),
+        )
+        for row in rows
+    ]
+
+
+def expire_watches(now: datetime) -> list[int]:
+    """End every watch past its time; the chats they were in."""
+    try:
+        rows = (
+            db_session.query(AgWatch.id, AgWatch.conversation_id)
+            .filter(AgWatch.status == "watching", AgWatch.expires_at <= now)
+            .all()
+        )
+        if not rows:
+            return []
+        db_session.query(AgWatch).filter(
+            AgWatch.id.in_([row.id for row in rows]), AgWatch.status == "watching"
+        ).update(
+            {AgWatch.status: "expired", AgWatch.ended_at: now},
+            synchronize_session=False,
+        )
+        db_session.commit()
+        return sorted({row.conversation_id for row in rows})
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not end the watches past their time")
+        return []
+
+
+def record_watch_price(watch_id: int, price: float, now: datetime) -> None:
+    try:
+        db_session.query(AgWatch).filter(
+            AgWatch.id == watch_id, AgWatch.status == "watching"
+        ).update(
+            {AgWatch.last_price: price, AgWatch.checked_at: now},
+            synchronize_session=False,
+        )
+        db_session.commit()
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not record the price of watch %s", watch_id)
+
+
+def fire_watch(watch_id: int, price: float | None, now: datetime, words: str) -> int | None:
+    """Mark a watch fired with ``words`` saying what it saw, and add its check-back due
+    now, together; the check-back carries the watch's note whole.
+
+    Returns:
+        The check-back's id; None when the watch had already ended.
+    """
+    try:
+        fired = (
+            db_session.query(AgWatch)
+            .filter(AgWatch.id == watch_id, AgWatch.status == "watching")
+            .update(
+                {
+                    AgWatch.status: "fired",
+                    AgWatch.fired_price: price,
+                    AgWatch.fired_words: words[:300],
+                    AgWatch.last_price: price,
+                    AgWatch.checked_at: now,
+                    AgWatch.ended_at: now,
+                },
+                synchronize_session=False,
+            )
+        )
+        if not fired:
+            db_session.rollback()
+            return None
+        row = db_session.get(AgWatch, watch_id)
+        if row is None:
+            db_session.rollback()
+            return None
+        check_back = AgCheckBack(
+            user_id=row.user_id,
+            bot_id=row.bot_id,
+            conversation_id=row.conversation_id,
+            note=row.note,
+            due_at=now,
+            options=row.options,
+            watch_id=watch_id,
+        )
+        db_session.add(check_back)
+        db_session.commit()
+        return int(check_back.id)
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not fire watch %s", watch_id)
+        return None
+
+
+INBOX_KINDS = ("result", "approval", "failed")
+INBOX_KEPT = 200
+INBOX_LISTED = 100
+INBOX_NOT_FOUND = "No such line in your inbox."
+
+
+@dataclass(frozen=True, slots=True)
+class NewInboxLine:
+    kind: str
+    origin: str
+    subject: str
+    text: str
+
+
+def inbox_line_to_dict(row: AgInbox) -> dict:
+    return {
+        "id": row.id,
+        "bot_id": row.bot_id,
+        "conversation_id": row.conversation_id,
+        "kind": row.kind,
+        "origin": row.origin,
+        "subject": row.subject,
+        "text": row.text,
+        "created_at": _iso(row.created_at),
+        "read_at": _iso(row.read_at),
+    }
+
+
+def add_inbox_line(
+    user_id: str, bot_id: int | None, conversation_id: int | None, line: NewInboxLine
+) -> int | None:
+    """Store a line, keeping the trader's newest :data:`INBOX_KEPT`; its id, or None."""
+    if line.kind not in INBOX_KINDS:
+        raise ValueError(f"Unknown inbox kind {line.kind!r}")
+    try:
+        row = AgInbox(
+            user_id=user_id,
+            bot_id=bot_id,
+            conversation_id=conversation_id,
+            kind=line.kind,
+            origin=line.origin,
+            subject=line.subject[:200],
+            text=line.text,
+        )
+        db_session.add(row)
+        db_session.flush()
+        kept = (
+            db_session.query(AgInbox.id)
+            .filter(AgInbox.user_id == user_id)
+            .order_by(AgInbox.id.desc())
+            .limit(INBOX_KEPT)
+        )
+        db_session.query(AgInbox).filter(
+            AgInbox.user_id == user_id, AgInbox.id.not_in(kept.scalar_subquery())
+        ).delete(synchronize_session=False)
+        db_session.commit()
+        return int(row.id)
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not store an inbox line")
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class InboxListing:
+    """The newest lines, how many of all are unread, and the chats any unread line is in."""
+
+    rows: list[dict]
+    unread: int
+    unread_chats: list[int]
+
+
+def inbox_of(user_id: str) -> InboxListing | None:
+    """The trader's inbox as the page lists it; None when the read failed."""
+    try:
+        rows = (
+            db_session.query(AgInbox)
+            .filter(AgInbox.user_id == user_id)
+            .order_by(AgInbox.id.desc())
+            .limit(INBOX_LISTED)
+            .all()
+        )
+        unread = db_session.query(AgInbox).filter(
+            AgInbox.user_id == user_id, AgInbox.read_at.is_(None)
+        )
+        chats = (
+            unread.filter(AgInbox.conversation_id.is_not(None))
+            .with_entities(AgInbox.conversation_id)
+            .distinct()
+            .order_by(AgInbox.conversation_id)
+            .all()
+        )
+        return InboxListing(
+            rows=[inbox_line_to_dict(row) for row in rows],
+            unread=unread.count(),
+            unread_chats=[int(chat) for (chat,) in chats],
+        )
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not read an inbox")
+        return None
+
+
+def read_inbox(
+    user_id: str, *, line_id: int | None = None, conversation_id: int | None = None
+) -> int | None:
+    """Mark read one line, a chat's lines, or with neither every line; how many changed.
+
+    None when the write failed.
+    """
+    try:
+        unread = db_session.query(AgInbox).filter(
+            AgInbox.user_id == user_id, AgInbox.read_at.is_(None)
+        )
+        if line_id is not None:
+            unread = unread.filter(AgInbox.id == line_id)
+        if conversation_id is not None:
+            unread = unread.filter(AgInbox.conversation_id == conversation_id)
+        changed = unread.update({AgInbox.read_at: utcnow()}, synchronize_session=False)
+        db_session.commit()
+        return int(changed)
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not mark inbox lines read")
+        return None
+
+
+def clear_inbox_line(user_id: str, line_id: int) -> tuple[bool, str | None]:
+    try:
+        removed = (
+            db_session.query(AgInbox)
+            .filter(AgInbox.id == line_id, AgInbox.user_id == user_id)
+            .delete(synchronize_session=False)
+        )
+        db_session.commit()
+        return (True, None) if removed else (False, INBOX_NOT_FOUND)
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not clear inbox line %s", line_id)
+        return False, "Could not clear the line"
+
+
+def fail_interrupted_check_backs(outcome: str) -> int:
+    """Fail every check-back a stop caught while starting; how many there were."""
+    try:
+        failed = (
+            db_session.query(AgCheckBack)
+            .filter(AgCheckBack.status == "starting")
+            .update(
+                {
+                    AgCheckBack.status: "failed",
+                    AgCheckBack.outcome: outcome[:300],
+                    AgCheckBack.ended_at: utcnow(),
+                },
+                synchronize_session=False,
+            )
+        )
+        db_session.commit()
+        return int(failed)
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not fail the interrupted check-backs")
+        return 0
+
+
+ROUTINES_PER_BOT = 20
+ROUTINE_NOT_FOUND = "Routine not found"
+ROUTINE_RUN_STATUSES = ("starting", "started", "failed", "missed", "skipped")
+#: The newest runs a routine keeps.
+ROUTINE_RUNS_KEPT = 200
+
+
+def routine_to_dict(row: AgRoutine) -> dict:
+    return {
+        "id": row.id,
+        "bot_id": row.bot_id,
+        "name": row.name,
+        "task": row.task,
+        "schedule": row.schedule,
+        "enabled": bool(row.enabled),
+        "options": row.options or {},
+        "failures": row.failures or 0,
+        "created_at": _iso(row.created_at),
+        "updated_at": _iso(row.updated_at),
+    }
+
+
+def routine_run_to_dict(row: AgRoutineRun) -> dict:
+    return {
+        "id": row.id,
+        "routine_id": row.routine_id,
+        "scheduled_for": _iso(row.scheduled_for),
+        "status": row.status,
+        "manual": bool(row.manual),
+        "conversation_id": row.conversation_id,
+        "outcome": row.outcome,
+        "created_at": _iso(row.created_at),
+    }
+
+
+def _owned_routine(routine_id: int, user_id: str) -> AgRoutine | None:
+    return (
+        db_session.query(AgRoutine)
+        .filter(AgRoutine.id == routine_id, AgRoutine.user_id == user_id)
+        .first()
+    )
+
+
+def _same_bot(column: Any, bot_id: int | None) -> Any:
+    return column.is_(None) if bot_id is None else column == bot_id
+
+
+def list_routines(user_id: str, bot_id: int | None) -> list[dict] | None:
+    """A bot's routines, oldest first; None when the read failed."""
+    try:
+        rows = (
+            db_session.query(AgRoutine)
+            .filter(AgRoutine.user_id == user_id, _same_bot(AgRoutine.bot_id, bot_id))
+            .order_by(AgRoutine.id)
+            .all()
+        )
+        return [routine_to_dict(row) for row in rows]
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not read the routines of bot %s", bot_id)
+        return None
+
+
+def get_routine(routine_id: int, user_id: str) -> dict | None:
+    try:
+        row = _owned_routine(routine_id, user_id)
+        return routine_to_dict(row) if row is not None else None
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not read routine %s", routine_id)
+        return None
+
+
+def create_routine(
+    user_id: str, bot_id: int | None, values: Mapping[str, Any]
+) -> tuple[dict | None, str | None]:
+    """Store a routine of ``values`` (name, task, schedule, enabled, options), already checked.
+
+    Returns:
+        ``(payload, error)``. Exactly one of the two is not None.
+    """
+    try:
+        count = (
+            db_session.query(AgRoutine)
+            .filter(AgRoutine.user_id == user_id, _same_bot(AgRoutine.bot_id, bot_id))
+            .count()
+        )
+        if count >= ROUTINES_PER_BOT:
+            return None, f"A bot has at most {ROUTINES_PER_BOT} routines."
+        row = AgRoutine(
+            user_id=user_id,
+            bot_id=bot_id,
+            name=values["name"],
+            task=values["task"],
+            search_words=values.get("search_words") or None,
+            schedule=dict(values["schedule"]),
+            enabled=bool(values.get("enabled", True)),
+            options=dict(values.get("options") or {}) or None,
+        )
+        db_session.add(row)
+        db_session.commit()
+        return routine_to_dict(row), None
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not store a routine for bot %s", bot_id)
+        return None, "Could not store the routine"
+
+
+def update_routine(
+    routine_id: int, user_id: str, values: Mapping[str, Any]
+) -> tuple[dict | None, str | None]:
+    """Change a routine's fields in ``values``, already checked; any change ends a run of failures.
+
+    Returns:
+        ``(payload, error)``: :data:`ROUTINE_NOT_FOUND` for no such routine.
+    """
+    try:
+        row = _owned_routine(routine_id, user_id)
+        if row is None:
+            return None, ROUTINE_NOT_FOUND
+        for field in ("name", "task", "search_words", "schedule", "enabled", "options"):
+            if field in values:
+                setattr(row, field, values[field])
+        row.failures = 0
+        row.failed_at = None
+        row.updated_at = utcnow()
+        db_session.commit()
+        return routine_to_dict(row), None
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not change routine %s", routine_id)
+        return None, "Could not change the routine"
+
+
+def routine_search_words(routine_id: int, user_id: str) -> str:
+    """The trader's own words a routine's runs search with; empty when it has none."""
+    try:
+        row = _owned_routine(routine_id, user_id)
+        return (row.search_words or "") if row is not None else ""
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not read routine %s", routine_id)
+        return ""
+
+
+def delete_routine(routine_id: int, user_id: str) -> tuple[bool, str | None]:
+    try:
+        row = _owned_routine(routine_id, user_id)
+        if row is None:
+            return False, ROUTINE_NOT_FOUND
+        db_session.query(AgRoutineRun).filter(AgRoutineRun.routine_id == routine_id).delete(
+            synchronize_session=False
+        )
+        db_session.delete(row)
+        db_session.commit()
+        return True, None
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not delete routine %s", routine_id)
+        return False, "Could not delete the routine"
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduledRoutine:
+    """An enabled routine, as the clock reads it."""
+
+    id: int
+    user_id: str
+    bot_id: int | None
+    name: str
+    task: str
+    schedule: dict[str, Any]
+    options: dict[str, Any]
+    failures: int
+    failed_at: datetime | None
+    created_at: datetime
+    #: The newest scheduled time it has a run for; None before its first.
+    last_scheduled: datetime | None
+    #: The chat of its newest run that started, to keep two from overlapping.
+    last_chat: int | None
+    search_words: str = ""
+
+
+def scheduled_routines() -> list[ScheduledRoutine]:
+    """Every enabled routine whose bot is not archived."""
+    try:
+        live_bot = or_(
+            AgRoutine.bot_id.is_(None),
+            AgRoutine.bot_id.in_(db_session.query(AgBot.id).filter(AgBot.archived.is_(False))),
+        )
+        rows = db_session.query(AgRoutine).filter(AgRoutine.enabled.is_(True), live_bot).all()
+        found = []
+        for row in rows:
+            last = (
+                db_session.query(func.max(AgRoutineRun.scheduled_for))
+                .filter(AgRoutineRun.routine_id == row.id, AgRoutineRun.manual.is_(False))
+                .scalar()
+            )
+            chat = (
+                db_session.query(AgRoutineRun.conversation_id)
+                .filter(AgRoutineRun.routine_id == row.id, AgRoutineRun.status == "started")
+                .order_by(AgRoutineRun.id.desc())
+                .limit(1)
+                .scalar()
+            )
+            found.append(
+                ScheduledRoutine(
+                    id=row.id,
+                    user_id=row.user_id,
+                    bot_id=row.bot_id,
+                    name=row.name,
+                    task=row.task,
+                    schedule=dict(row.schedule or {}),
+                    options=dict(row.options or {}),
+                    failures=row.failures or 0,
+                    failed_at=row.failed_at,
+                    created_at=row.created_at,
+                    last_scheduled=last,
+                    last_chat=chat,
+                    search_words=row.search_words or "",
+                )
+            )
+        return found
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not read the scheduled routines")
+        return []
+
+
+def claim_routine_run(
+    routine_id: int,
+    user_id: str,
+    scheduled_for: datetime,
+    status: str,
+    *,
+    manual: bool = False,
+    outcome: str | None = None,
+) -> int | None:
+    """Record a routine's run for ``scheduled_for``; None when that time already has one."""
+    if status not in ROUTINE_RUN_STATUSES:
+        raise ValueError(f"Unknown routine run status {status!r}")
+    try:
+        row = AgRoutineRun(
+            routine_id=routine_id,
+            user_id=user_id,
+            scheduled_for=scheduled_for,
+            status=status,
+            manual=manual,
+            outcome=outcome[:300] if outcome else None,
+        )
+        db_session.add(row)
+        db_session.commit()
+        run_id = int(row.id)
+    except IntegrityError:
+        db_session.rollback()
+        return None
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not record a run of routine %s", routine_id)
+        return None
+    _trim_runs(routine_id)
+    return run_id
+
+
+def _trim_runs(routine_id: int) -> None:
+    try:
+        kept = (
+            db_session.query(AgRoutineRun.id)
+            .filter(AgRoutineRun.routine_id == routine_id)
+            .order_by(AgRoutineRun.id.desc())
+            .offset(ROUTINE_RUNS_KEPT)
+            .limit(1)
+            .scalar()
+        )
+        if kept is None:
+            return
+        db_session.query(AgRoutineRun).filter(
+            AgRoutineRun.routine_id == routine_id,
+            AgRoutineRun.id <= kept,
+            AgRoutineRun.status != "starting",
+        ).delete(synchronize_session=False)
+        db_session.commit()
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not trim the runs of routine %s", routine_id)
+
+
+def settle_routine_run(
+    run_id: int,
+    routine_id: int,
+    status: str,
+    *,
+    conversation_id: int | None = None,
+    outcome: str | None = None,
+) -> None:
+    """Record how a run went, and keep its routine's count of failures in a row."""
+    if status not in ROUTINE_RUN_STATUSES:
+        raise ValueError(f"Unknown routine run status {status!r}")
+    try:
+        db_session.query(AgRoutineRun).filter(AgRoutineRun.id == run_id).update(
+            {
+                AgRoutineRun.status: status,
+                AgRoutineRun.conversation_id: conversation_id,
+                AgRoutineRun.outcome: outcome[:300] if outcome else None,
+            },
+            synchronize_session=False,
+        )
+        failed = status == "failed"
+        db_session.query(AgRoutine).filter(AgRoutine.id == routine_id).update(
+            {
+                AgRoutine.failures: (AgRoutine.failures + 1) if failed else 0,
+                AgRoutine.failed_at: utcnow() if failed else None,
+            },
+            synchronize_session=False,
+        )
+        db_session.commit()
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not record how run %s went", run_id)
+
+
+def release_routine_run(run_id: int) -> None:
+    """Give back a run's time that could not start yet, so it is tried again."""
+    try:
+        db_session.query(AgRoutineRun).filter(
+            AgRoutineRun.id == run_id, AgRoutineRun.status == "starting"
+        ).delete(synchronize_session=False)
+        db_session.commit()
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not give back run %s", run_id)
+
+
+def finish_once_routine(routine_id: int) -> None:
+    """Turn off a one-time routine once its time has had its run."""
+    try:
+        db_session.query(AgRoutine).filter(AgRoutine.id == routine_id).update(
+            {AgRoutine.enabled: False}, synchronize_session=False
+        )
+        db_session.commit()
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not turn off routine %s", routine_id)
+
+
+def routine_runs(routine_id: int, user_id: str, limit: int = 50) -> list[dict] | None:
+    """A routine's newest runs, newest first; None when the read failed."""
+    try:
+        rows = (
+            db_session.query(AgRoutineRun)
+            .filter(AgRoutineRun.routine_id == routine_id, AgRoutineRun.user_id == user_id)
+            .order_by(AgRoutineRun.id.desc())
+            .limit(limit)
+            .all()
+        )
+        return [routine_run_to_dict(row) for row in rows]
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not read the runs of routine %s", routine_id)
+        return None
+
+
+def fail_interrupted_routine_runs(outcome: str) -> int:
+    """Fail every run a stop caught while starting; how many there were.
+
+    A one-time routine whose time such a run took is turned off, as the run
+    would have turned it off.
+    """
+    try:
+        caught = {
+            routine_id
+            for (routine_id,) in db_session.query(AgRoutineRun.routine_id).filter(
+                AgRoutineRun.status == "starting", AgRoutineRun.manual.is_(False)
+            )
+        }
+        failed = (
+            db_session.query(AgRoutineRun)
+            .filter(AgRoutineRun.status == "starting")
+            .update(
+                {AgRoutineRun.status: "failed", AgRoutineRun.outcome: outcome[:300]},
+                synchronize_session=False,
+            )
+        )
+        for routine in db_session.query(AgRoutine).filter(AgRoutine.id.in_(caught)):
+            if (routine.schedule or {}).get("kind") == "once":
+                routine.enabled = False
+        db_session.commit()
+        return int(failed)
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not fail the interrupted routine runs")
+        return 0
 
 
 def take_queued(conversation_id: int, queued_id: int | None = None) -> dict | None:
@@ -4103,6 +5456,60 @@ def write_learned_skill(
         return False, "Could not save the skill"
 
 
+def import_bot(
+    user_id: str,
+    values: Mapping[str, Any],
+    skills: Sequence[LearnedSkill],
+    notes: str,
+    *,
+    summary: str,
+) -> tuple[dict | None, str | None]:
+    """Add a bot with its skills and notes, all or nothing, each journalled as the trader's.
+
+    Args:
+        values: The bot's fields, already checked by ``services.agent.bots.checked``.
+        skills: Checked skills with distinct names.
+
+    Returns:
+        ``(payload, error)``. Exactly one of the two is not None.
+    """
+    try:
+        row = AgBot(user_id=user_id, **{k: v for k, v in values.items() if k in BOT_FIELDS})
+        db_session.add(row)
+        db_session.flush()
+        for skill in skills:
+            _put_skill(user_id, row.id, skill.name, None, skill)
+            _journal_skill(
+                user_id,
+                row.id,
+                skill.name,
+                actor="person",
+                summary=summary,
+                before=None,
+                after=_skill_json(skill),
+                conversation_id=None,
+            )
+        if notes:
+            db_session.add(AgMemory(user_id=user_id, bot_id=row.id, notes=notes, revision=1))
+            db_session.add(
+                AgMemoryChange(
+                    user_id=user_id,
+                    bot_id=row.id,
+                    actor="person",
+                    summary=summary[:300],
+                    revision=1,
+                    notes_before="",
+                    notes_after=notes,
+                )
+            )
+        db_session.commit()
+        return bot_to_dict(row), None
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not import an agent bot for %s", user_id)
+        return None, "Could not import the bot"
+
+
 def skill_changes(user_id: str, bot_id: int, limit: int = 50) -> list[dict] | None:
     """The bot's skill writes, newest first; None when unreadable."""
     try:
@@ -4190,3 +5597,172 @@ def undo_skill_change(user_id: str, bot_id: int, change_id: int) -> tuple[bool, 
         db_session.rollback()
         logger.exception("Could not undo a skill change of agent bot %s", bot_id)
         return False, "Could not undo the change"
+
+
+# ---------------------------------------------------------------------------
+# Chat apps
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ChannelAccount:
+    """The account a chat app message came from, as the app names it."""
+
+    kind: str
+    external_id: str
+    chat_id: str
+    label: str
+
+
+def channel_to_dict(row: AgChannel) -> dict:
+    return {
+        "kind": row.kind,
+        "label": row.label,
+        "bot_id": row.bot_id,
+        "conversation_id": row.conversation_id,
+        "trading": bool(row.trading),
+        "created_at": _iso(row.created_at),
+    }
+
+
+def pair_channel(user_id: str, account: ChannelAccount) -> dict | None:
+    """Pair ``account`` with the trader, replacing either side's earlier pairing.
+
+    Returns:
+        The pairing, or None when it could not be stored.
+    """
+    if account.kind not in CHANNEL_KINDS:
+        raise ValueError(f"Unknown chat app {account.kind!r}")
+    try:
+        db_session.query(AgChannel).filter(
+            AgChannel.kind == account.kind,
+            or_(AgChannel.user_id == user_id, AgChannel.external_id == account.external_id),
+        ).delete(synchronize_session=False)
+        row = AgChannel(
+            user_id=user_id,
+            kind=account.kind,
+            external_id=account.external_id,
+            chat_id=account.chat_id,
+            label=account.label[:120],
+        )
+        db_session.add(row)
+        db_session.commit()
+        return channel_to_dict(row)
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not pair a %s account", account.kind)
+        return None
+
+
+def channels_of(user_id: str) -> list[dict] | None:
+    """The trader's paired chat apps; None when the read failed."""
+    try:
+        rows = (
+            db_session.query(AgChannel)
+            .filter(AgChannel.user_id == user_id)
+            .order_by(AgChannel.kind)
+            .all()
+        )
+        return [channel_to_dict(row) for row in rows]
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not read the chat apps of %s", user_id)
+        return None
+
+
+def channel_link(kind: str, external_id: str, chat_id: str) -> dict | None:
+    """The pairing of an account in a chat app, in the chat it paired in, with its trader.
+
+    Raises:
+        SQLAlchemyError: The read failed.
+    """
+    row = (
+        db_session.query(AgChannel)
+        .filter(
+            AgChannel.kind == kind,
+            AgChannel.external_id == external_id,
+            AgChannel.chat_id == chat_id,
+        )
+        .first()
+    )
+    return None if row is None else {**channel_to_dict(row), "user_id": str(row.user_id)}
+
+
+def point_channel(user_id: str, kind: str, bot_id: int | None, conversation_id: int | None) -> bool:
+    """Send the pairing's next message to ``bot_id``'s chat ``conversation_id``.
+
+    None for ``conversation_id`` opens a new chat with the next message.
+    Returns whether the trader had the pairing.
+
+    Raises:
+        SQLAlchemyError: The write failed.
+    """
+    try:
+        changed = (
+            db_session.query(AgChannel)
+            .filter(AgChannel.user_id == user_id, AgChannel.kind == kind)
+            .update(
+                {AgChannel.bot_id: bot_id, AgChannel.conversation_id: conversation_id},
+                synchronize_session=False,
+            )
+        )
+        db_session.commit()
+        return changed > 0
+    except SQLAlchemyError:
+        db_session.rollback()
+        raise
+
+
+def unpair_channel(user_id: str, kind: str) -> bool | None:
+    """Remove the trader's pairing with ``kind``: whether there was one, None on failure."""
+    try:
+        removed = (
+            db_session.query(AgChannel)
+            .filter(AgChannel.user_id == user_id, AgChannel.kind == kind)
+            .delete(synchronize_session=False)
+        )
+        db_session.commit()
+        return removed > 0
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not unpair %s for %s", kind, user_id)
+        return None
+
+
+def set_channel_trading(user_id: str, kind: str, trading: bool) -> bool | None:
+    """Let the trader's pairing with ``kind`` trade, or not: whether there was one, None on failure."""
+    try:
+        changed = (
+            db_session.query(AgChannel)
+            .filter(AgChannel.user_id == user_id, AgChannel.kind == kind)
+            .update({AgChannel.trading: trading}, synchronize_session=False)
+        )
+        db_session.commit()
+        return changed > 0
+    except Exception:
+        db_session.rollback()
+        logger.exception("Could not set trading on %s for %s", kind, user_id)
+        return None
+
+
+def unpair_account(kind: str, external_id: str) -> str | None:
+    """Remove an account's pairing, as asked from the app; the trader it had, or None.
+
+    Raises:
+        SQLAlchemyError: The write failed.
+    """
+    try:
+        row = (
+            db_session.query(AgChannel)
+            .filter(AgChannel.kind == kind, AgChannel.external_id == external_id)
+            .first()
+        )
+        if row is None:
+            return None
+        user_id = str(row.user_id)
+        db_session.delete(row)
+        db_session.commit()
+        return user_id
+    except SQLAlchemyError:
+        db_session.rollback()
+        raise

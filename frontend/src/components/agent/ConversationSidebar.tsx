@@ -45,14 +45,11 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertCircle,
-  Brain,
   ChevronRight,
   Loader2,
-  NotebookText,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
-  Settings2,
   Trash2,
 } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
@@ -87,8 +84,11 @@ import type { MemoryBot } from '@/lib/agent/memory'
 import { formatRelative } from '@/lib/agent/relativeTime'
 import type { AgentMessage } from '@/lib/agent/useAgentStream'
 import { cn } from '@/lib/utils'
+import { ArchivedBots } from './ArchivedBots'
 import { BotAvatar } from './BotAvatar'
+import { BotRowMenu } from './BotRowMenu'
 import { ChatSearch } from './ChatSearch'
+import { InboxButton } from './Inbox'
 
 /** Where the collapsed preference is remembered, namespaced like every oa- key. */
 const COLLAPSED_KEY = 'oa-agent-sidebar-collapsed'
@@ -172,14 +172,17 @@ export interface ConversationSidebarProps {
   onOpenMemory?: (bot: MemoryBot) => void
   /** Open a bot's journal, the built-in bot's too. Absent, the journal is not shown here. */
   onOpenJournal?: (bot: MemoryBot) => void
+  /** Export a bot to a file, the built-in bot's too. Absent, bots are not exported here. */
+  onExportBot?: (bot: MemoryBot) => void
+  /** Ask to delete a bot. Absent, bots are not deleted here. */
+  onDeleteBot?: (bot: Bot) => void
+  /** Ask to archive a bot. Absent, bots are not archived here. */
+  onArchiveBot?: (bot: Bot) => void
   className?: string
 }
 
 /** How many of a bot's chats show before "Show all". */
 const CHATS_SHOWN = 6
-
-/** How often a list with a chat still answering is read again, in ms. */
-const ANSWERING_POLL_MS = 5_000
 
 const NO_CHATS: Conversation[] = []
 
@@ -233,6 +236,9 @@ export function ConversationSidebar({
   onEditBot,
   onOpenMemory,
   onOpenJournal,
+  onExportBot,
+  onDeleteBot,
+  onArchiveBot,
   className,
 }: ConversationSidebarProps) {
   const queryClient = useQueryClient()
@@ -269,7 +275,9 @@ export function ConversationSidebar({
   const sections = useMemo<Section[]>(
     () => [
       { id: null, name: builtin.name, color: BUILTIN_COLOR, bot: null },
-      ...bots.map((bot) => ({ id: bot.id, name: bot.name, color: bot.color, bot })),
+      ...bots
+        .filter((bot) => !bot.archived)
+        .map((bot) => ({ id: bot.id, name: bot.name, color: bot.color, bot })),
     ],
     [bots, builtin.name]
   )
@@ -411,6 +419,8 @@ export function ConversationSidebar({
         </Button>
       </div>
 
+      <InboxButton bots={botListing} busy={busy} onOpenChat={(id) => void handleOpen(id)} />
+
       <ChatSearch
         surface={surface}
         bots={botListing}
@@ -442,6 +452,9 @@ export function ConversationSidebar({
                 onEditBot={onEditBot}
                 onOpenMemory={onOpenMemory}
                 onOpenJournal={onOpenJournal}
+                onExportBot={onExportBot}
+                onDeleteBot={onDeleteBot}
+                onArchiveBot={onArchiveBot}
                 onDelete={(conversation) => {
                   setDeleteError(null)
                   setPendingDelete(conversation)
@@ -467,6 +480,7 @@ export function ConversationSidebar({
                 New bot
               </Button>
             )}
+            <ArchivedBots bots={bots} busy={busy} onDeleteBot={onDeleteBot} />
           </>
         )}
       </ChatSearch>
@@ -568,20 +582,25 @@ interface BotSectionProps {
   onEditBot?: (bot: Bot | null) => void
   onOpenMemory?: (bot: MemoryBot) => void
   onOpenJournal?: (bot: MemoryBot) => void
+  onExportBot?: (bot: MemoryBot) => void
+  onDeleteBot?: (bot: Bot) => void
+  onArchiveBot?: (bot: Bot) => void
   onDelete: (conversation: Conversation) => void
 }
 
 /** A bot's mascot in its section, at work while any of its chats is answering. */
 function SectionMascot({
-  color,
+  section,
   chats,
 }: {
-  color: string | null
+  section: Section
   chats: readonly { running?: boolean }[]
 }) {
   return (
     <BotAvatar
-      color={color}
+      color={section.color}
+      faceColor={section.bot?.face_color}
+      shape={section.bot?.shape}
       size={26}
       state={chats.some((chat) => chat.running) ? 'working' : 'idle'}
     />
@@ -590,8 +609,19 @@ function SectionMascot({
 
 type SectionActionsProps = Pick<
   BotSectionProps,
-  'section' | 'busy' | 'onNewChat' | 'onEditBot' | 'onOpenMemory' | 'onOpenJournal'
->
+  | 'section'
+  | 'busy'
+  | 'onNewChat'
+  | 'onEditBot'
+  | 'onOpenMemory'
+  | 'onOpenJournal'
+  | 'onExportBot'
+  | 'onDeleteBot'
+  | 'onArchiveBot'
+> & {
+  menuOpen: boolean
+  onMenuOpenChange: (open: boolean) => void
+}
 
 function SectionActions({
   section,
@@ -600,39 +630,22 @@ function SectionActions({
   onEditBot,
   onOpenMemory,
   onOpenJournal,
+  onExportBot,
+  onDeleteBot,
+  onArchiveBot,
+  menuOpen,
+  onMenuOpenChange,
 }: SectionActionsProps) {
   const bot = section.bot
-  const opened = { id: section.id, name: section.name, color: section.color }
+  const opened = {
+    id: section.id,
+    name: section.name,
+    color: section.color,
+    face_color: section.bot?.face_color ?? null,
+    shape: section.bot?.shape ?? null,
+  }
   return (
     <>
-      {onEditBot && bot && (
-        <SectionAction
-          label={`${section.name} settings`}
-          title="Bot settings"
-          disabled={busy}
-          onClick={() => onEditBot(bot)}
-        >
-          <Settings2 className="h-3.5 w-3.5" aria-hidden />
-        </SectionAction>
-      )}
-      {onOpenMemory && (
-        <SectionAction
-          label={`${section.name} memory`}
-          title="Memory"
-          onClick={() => onOpenMemory(opened)}
-        >
-          <Brain className="h-3.5 w-3.5" aria-hidden />
-        </SectionAction>
-      )}
-      {onOpenJournal && (
-        <SectionAction
-          label={`${section.name} journal`}
-          title="Journal"
-          onClick={() => onOpenJournal(opened)}
-        >
-          <NotebookText className="h-3.5 w-3.5" aria-hidden />
-        </SectionAction>
-      )}
       <SectionAction
         label={`New chat with ${section.name}`}
         title="New chat"
@@ -641,6 +654,19 @@ function SectionActions({
       >
         <Plus className="h-3.5 w-3.5" aria-hidden />
       </SectionAction>
+      <BotRowMenu
+        name={section.name}
+        open={menuOpen}
+        onOpenChange={onMenuOpenChange}
+        className={ON_HOVER}
+        busy={busy}
+        onEditProfile={onEditBot && bot ? () => onEditBot(bot) : undefined}
+        onOpenMemory={onOpenMemory ? () => onOpenMemory(opened) : undefined}
+        onOpenJournal={onOpenJournal ? () => onOpenJournal(opened) : undefined}
+        onExport={onExportBot ? () => onExportBot(opened) : undefined}
+        onArchive={onArchiveBot && bot ? () => onArchiveBot(bot) : undefined}
+        onDelete={onDeleteBot && bot ? () => onDeleteBot(bot) : undefined}
+      />
     </>
   )
 }
@@ -670,6 +696,68 @@ function SectionAction({ label, title, disabled, onClick, children }: SectionAct
   )
 }
 
+type SectionHeaderProps = Omit<SectionActionsProps, 'menuOpen' | 'onMenuOpenChange'> & {
+  open: boolean
+  listId: string
+  fetching: boolean
+  chats: readonly { running?: boolean }[]
+  onToggle: (id: number | null) => void
+}
+
+/** A bot's row: opens its chats, and its "..." menu, which a right-click opens too. */
+function SectionHeader({
+  section,
+  open,
+  listId,
+  fetching,
+  chats,
+  onToggle,
+  ...actions
+}: SectionHeaderProps) {
+  const [menuOpen, setMenuOpen] = useState(false)
+  const { onOpenMemory, onOpenJournal, onExportBot, onEditBot, onDeleteBot, onArchiveBot } = actions
+  const hasMenu =
+    Boolean(onOpenMemory || onOpenJournal || onExportBot) ||
+    Boolean(section.bot && (onEditBot || onDeleteBot || onArchiveBot))
+  return (
+    <div
+      className="group flex items-center gap-0.5 rounded-lg pr-1 hover:bg-muted/60"
+      onContextMenu={(event) => {
+        if (!hasMenu) return
+        event.preventDefault()
+        setMenuOpen(true)
+      }}
+    >
+      <button
+        type="button"
+        onClick={() => onToggle(section.id)}
+        aria-expanded={open}
+        aria-controls={listId}
+        className="flex min-w-0 flex-1 items-center gap-2 rounded-lg py-1.5 pl-1.5 text-left"
+      >
+        <ChevronRight
+          className={cn(
+            'h-3 w-3 shrink-0 text-muted-foreground transition-transform',
+            open && 'rotate-90'
+          )}
+          aria-hidden
+        />
+        <SectionMascot section={section} chats={chats} />
+        <span className="truncate text-sm font-medium">{section.name}</span>
+        {fetching && (
+          <Loader2 className="h-3 w-3 shrink-0 animate-spin text-muted-foreground" aria-hidden />
+        )}
+      </button>
+      <SectionActions
+        section={section}
+        {...actions}
+        menuOpen={menuOpen}
+        onMenuOpenChange={setMenuOpen}
+      />
+    </div>
+  )
+}
+
 function BotSection({
   section,
   open,
@@ -683,6 +771,9 @@ function BotSection({
   onEditBot,
   onOpenMemory,
   onOpenJournal,
+  onExportBot,
+  onDeleteBot,
+  onArchiveBot,
   onDelete,
 }: BotSectionProps) {
   const listId = useId()
@@ -699,8 +790,6 @@ function BotSection({
     // column.
     staleTime: 15_000,
     enabled: open,
-    refetchInterval: (query) =>
-      query.state.data?.some((conversation) => conversation.running) ? ANSWERING_POLL_MS : false,
   })
   const conversations = chats.data ?? NO_CHATS
   const visible = useMemo(() => {
@@ -713,36 +802,22 @@ function BotSection({
 
   return (
     <section aria-label={section.name}>
-      <div className="group flex items-center gap-0.5 rounded-lg pr-1 hover:bg-muted/60">
-        <button
-          type="button"
-          onClick={() => onToggle(section.id)}
-          aria-expanded={open}
-          aria-controls={listId}
-          className="flex min-w-0 flex-1 items-center gap-2 rounded-lg py-1.5 pl-1.5 text-left"
-        >
-          <ChevronRight
-            className={cn(
-              'h-3 w-3 shrink-0 text-muted-foreground transition-transform',
-              open && 'rotate-90'
-            )}
-            aria-hidden
-          />
-          <SectionMascot color={section.color} chats={conversations} />
-          <span className="truncate text-sm font-medium">{section.name}</span>
-          {open && chats.isFetching && !chats.isPending && (
-            <Loader2 className="h-3 w-3 shrink-0 animate-spin text-muted-foreground" aria-hidden />
-          )}
-        </button>
-        <SectionActions
-          section={section}
-          busy={busy}
-          onNewChat={onNewChat}
-          onEditBot={onEditBot}
-          onOpenMemory={onOpenMemory}
-          onOpenJournal={onOpenJournal}
-        />
-      </div>
+      <SectionHeader
+        section={section}
+        open={open}
+        listId={listId}
+        fetching={open && chats.isFetching && !chats.isPending}
+        chats={conversations}
+        onToggle={onToggle}
+        busy={busy}
+        onNewChat={onNewChat}
+        onEditBot={onEditBot}
+        onOpenMemory={onOpenMemory}
+        onOpenJournal={onOpenJournal}
+        onExportBot={onExportBot}
+        onDeleteBot={onDeleteBot}
+        onArchiveBot={onArchiveBot}
+      />
 
       {open && (
         <div id={listId} className="pb-1 pl-5">
