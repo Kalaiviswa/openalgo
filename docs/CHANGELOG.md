@@ -8,6 +8,11 @@ fix, live in [docs/releases](releases/).
 
 ## [Unreleased]
 
+### Nubra holdings
+
+- Holdings on Nubra show the quantity you hold and its last price. Both read 0
+  before, while the invested value and profit were right.
+
 ### Slack and Discord chat apps
 
 Talk to your bots from a Slack or Discord direct message, as on Telegram and
